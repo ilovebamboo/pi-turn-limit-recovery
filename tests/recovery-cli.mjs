@@ -1,0 +1,271 @@
+/** Run both real CLIs with an isolated home and a synthetic loopback provider. Node 22+. */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const extension = fileURLToPath(new URL('../extensions/turn-limit-recovery.ts', import.meta.url));
+const task = 'TASK_PRESERVE_1281';
+const result = 'ALREADY_READ_4281';
+const ok = 'TEST_OK_9283';
+const site = () => `站点出错了，请稍后重试；多次出现请联系管理员。（请求ID：${randomUUID()}）`;
+const limit = 'session_turn_limit_exceeded · 当前会话模型已回复 105 轮，达到上限。请输入 /compact 压缩上下文后继续。';
+const limit100 = 'session_turn_limit_exceeded · invalid_request_error · 当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new conversation.';
+const uncertain = 'Generation did not complete: the upstream response was interrupted. This site started transmitting a response, but it may contain only status information. No automatic retry was made after that to avoid duplicate output or tool execution. Check existing content and tool execution status before retrying. (request id: synthetic-request-000000000000000000000)';
+const cases = {
+  site: {},
+  h2: { error: 'Upstream HTTP/2 stream failed' },
+  early: { error: 'Upstream stream ended prematurely; safe to retry' },
+  busy: { error: '账号并发窗口已满，请稍后重试或提高并发上限', failures: 4, expected: 5 },
+  unavailable: { error: '无可用账号，请稍后重试' },
+  responses: { error: '请求 OpenAI Responses API 失败' },
+  uncertain: { error: uncertain, failures: 20, expected: 2, stop: true },
+  gateway: { error: 'HTTP 524' },
+  sustained: { failures: 20, expected: 4, stop: true },
+  budget: { failures: 20, retries: 1, expected: 2, stop: true },
+  mixed: { failures: 20, expected: 4, stop: true, mixed: true },
+  tools: { tools: true, failures: 2, expected: 4 },
+  cancel: { cancel: true, expected: 1, stop: true },
+  visible: { visible: true, expected: 1, stop: true },
+  unauthorized: { status: 401, expected: 1, stop: true },
+  unknown: { error: 'unrecognized failure', expected: 1, stop: true },
+  disabled: { disabled: true, expected: 1, stop: true },
+  alias: { alias: true, expected: 1, stop: true },
+  address: { address: true, expected: 1, stop: true },
+  missing: { missing: true, expected: 1, stop: true },
+  ordinary: { failures: 0, expected: 1 },
+  long: { limit: true },
+  short: { limit: true, short: true },
+  shortTools: { limit: true, short: true, tools: true, expected: 3 },
+  vision: { limit: true, vision: true, tools: true, expected: 3 },
+  visionShort: { limit: true, vision: true, short: true, tools: true, expected: 3 },
+  repeat: { limit: true, failures: 2, expected: 2, stop: true },
+  shortRepeat: { limit: true, short: true, failures: 2, expected: 2, stop: true },
+  summaryError: { limit: true, summaryError: true, expected: 1, stop: true },
+  shortSummaryError: { limit: true, short: true, summaryError: true, expected: 1, stop: true },
+  noCompact: { limit: true, noCompact: true, expected: 1, stop: true },
+  otherLimit: { limit: true, alias: true, expected: 1, stop: true },
+  interruptedTool: { partialTool: true, expected: 1, stop: true },
+  disabledBudget: { retries: 0, expected: 1, stop: true },
+  noContinue: { omp: true, limit: true, noContinue: true, expected: 1, stop: true },
+  conflict: { omp: true, conflict: true, expected: 1, stop: true },
+};
+
+function history(file, cwd, model, provider, short) {
+  const timestamp = new Date().toISOString();
+  const rows = [{ type: 'session', version: 3, id: randomUUID(), cwd, timestamp }];
+  for (let i = 1; i <= 200; i++) {
+    const message = { role: i % 2 ? 'user' : 'assistant', timestamp: 1700000000000 + i,
+      content: [{ type: 'text', text: `past-${i} ` + ' XYZ'.repeat(short ? 0 : 200) }] };
+    if (!(i % 2)) Object.assign(message, { api: 'openai-completions', provider, model: model.id,
+      stopReason: 'stop', usage: { input: 40, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 55,
+        cost: { ...model.cost, total: 0 } } });
+    rows.push({ type: 'message', timestamp, message, id: i.toString(16).padStart(8, '0'),
+      parentId: i === 1 ? null : rows.at(-1).id });
+  }
+  writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+}
+
+async function run(cli, name, c) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'recovery-cli-')));
+  const dir = join(home, '.' + cli, 'agent');
+  const omp = cli === 'omp';
+  const messages = [], events = [], outcomes = [], errors = [];
+  let failures = 0, success = false, child, summaries = 0;
+  const step = c.tools ? 1 : 0;
+  const emitted = [];
+  let skippedTools = 0;
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+    let raw = '';
+    for await (const buf of req) raw += buf;
+    const body = JSON.parse(raw);
+    // OMP may also run capability probes and per-summary requests.
+    const main = body.tools?.some(t => t.function?.name === 'read');
+    const summary = c.limit && !main && body.messages.length > 1 && messages.length > 0;
+    if (summary) summaries++;
+    if (summary && c.summaryError) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'SUMMARY_FAILURE' } }));
+    }
+    if (main) messages.push(body.messages);
+    if (process.env.TRACE_FIXTURE) console.error('request', main, body.messages.length, body.tools?.map(t => [t.function.name, t.function.parameters.required]),
+      body.messages.filter(m => m.role === 'tool').map(m => [JSON.stringify(m).includes(result), JSON.stringify(m).length]));
+    if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
+      res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
+        message: c.vision ? limit100 : c.limit ? limit : site() } }));
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const send = data => res.write(`data: ${JSON.stringify(data)}\n\n`);
+    const chunk = (delta, finish_reason = null) => send({ id: 'fixture', object: 'chat.completion.chunk',
+      created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] });
+    if (main && c.tools && messages.length === 1) {
+      chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'read_01', type: 'function',
+        function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
+      chunk({}, 'tool_calls');
+    } else if (main && !c.limit && failures < (c.failures ?? 1)) {
+      failures++;
+      chunk({ role: 'assistant', content: c.visible ? 'PARTIAL_OUTPUT' : ' ' });
+      chunk({ reasoning_content: 'SYNTHETIC_THINKING' });
+      if (c.partialTool) chunk({ tool_calls: [{ index: 0, id: 'partial_1', type: 'function',
+        function: { name: 'read', arguments: '{"path":"' } }] });
+      const msg = c.mixed && failures % 2 ? '无可用账号，请稍后重试' : c.error ?? site();
+      emitted.push(msg);
+      send({ error: { message: msg } });
+      return res.end();
+    } else {
+      chunk({ role: 'assistant', content: main ? ok : 'SYNTHETIC_SUMMARY' });
+      chunk({}, 'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+    const provider = c.alias ? 'other' : 'codex';
+    const model = { id: 'test-llm', name: 'test-llm', contextWindow: 128000, maxTokens: 4096,
+      input: c.vision ? ['text', 'image'] : ['text'], reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    mkdirSync(join(dir, 'extensions'), { recursive: true });
+    copyFileSync(extension, join(dir, 'extensions/turn-limit-recovery.ts'));
+    if (c.conflict) writeFileSync(join(dir, 'extensions/first.ts'), `
+      import { streamOpenAICompletions } from '@oh-my-pi/pi-ai/providers/register-builtins';
+      export default function (pi) {
+        pi.registerProvider('codex', { stream(...args) {
+          process.stderr.write('FIXTURE_OWNER_ACTIVE\\n');
+          return streamOpenAICompletions(...args);
+        } });
+      }`);
+    if (omp && c.short) writeFileSync(join(dir, 'extensions/observer.ts'), `
+      import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
+      export default function (pi) {
+        const keep = lookup('compaction.keepRecentTokens');
+        pi.on('before_agent_start', () => process.stderr.write('FIXTURE_START_' + keep.get(pi.pi.settings) + '\\n'));
+        pi.on('agent_end', () => process.stderr.write('FIXTURE_END_' + keep.get(pi.pi.settings) + '\\n'));
+      }`);
+    mkdirSync(join(home, '.config'));
+    if (!c.missing) writeFileSync(join(home, '.config/pi-turn-limit-recovery.json'), JSON.stringify({
+      provider: 'codex', baseUrl: c.address ? baseUrl + '/other' : baseUrl }));
+    writeFileSync(join(dir, omp ? 'models.yml' : 'models.json'), JSON.stringify({ providers: {
+      [provider]: { baseUrl, api: 'openai-completions', apiKey: 'synthetic-test', models: [model] } } }));
+    const retry = { enabled: !c.disabled, maxRetries: c.retries ?? 8, baseDelayMs: c.cancel ? 1500 : 30 };
+    if (!omp) retry.provider = { maxRetries: 0 };
+    const compaction = { enabled: !c.noCompact, keepRecentTokens: 20000 };
+    if (omp) compaction.autoContinue = !c.noContinue;
+    const configPath = join(dir, omp ? 'config.yml' : 'settings.json');
+    const config = JSON.stringify({ retry, compaction });
+    writeFileSync(configPath, config);
+    writeFileSync(join(home, 'example.txt'), result);
+    const args = ['--offline', '--mode', 'rpc', '--tools', 'read', '--model', `${provider}/${model.id}`];
+    if (omp) args.push('--no-title', '--no-skills', '--no-rules', '--no-lsp', '--no-context-files', '--no-ui');
+    const sessions = join(dir, 'sessions', 'synthetic');
+    const file = join(sessions, 'example.jsonl');
+    if (c.limit) {
+      mkdirSync(sessions, { recursive: true });
+      history(file, home, model, provider, c.short);
+      if (!omp) args.push('--session-dir', sessions);
+      args.push('--session', file);
+    }
+    else args.push('--no-session');
+    const env = { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: '1', TMPDIR: home,
+      HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: 'localhost,127.0.0.1', NO_COLOR: '1' };
+    child = spawn(cli, args, { cwd: home, env, timeout: 24000, stdio: ['pipe', 'pipe', 'pipe'] });
+    const send = data => child.stdin.write(JSON.stringify(data) + '\n');
+    let diagnostics = '';
+    child.stderr.on('data', data => { diagnostics += data; });
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    send({ id: 'task', type: 'prompt', message: task });
+    let settled = false;
+    for await (const line of lines) {
+      const e = JSON.parse(line);
+      events.push(e.type);
+      // OMP emits a paired synthetic failure when a tool stream is interrupted.
+      if (c.partialTool && e.type === 'tool_execution_end' && e.isError &&
+          e.result?.content?.[0]?.text?.startsWith('Tool call was not executed because the provider stream ended')) skippedTools++;
+      if (process.env.TRACE_FIXTURE && !['message_update','tool_execution_update'].includes(e.type)) {
+        console.error(e.type, e.message?.stopReason ?? '', e.isError ?? '', e.errorMessage?.slice(0, 140) ?? '',
+          e.message?.errorMessage?.slice(0, 180) ?? '', e.message?.errorClassificationMessage?.slice(0, 100) ?? '',
+          e.message?.errorStatus ?? '', e.message?.errorId ?? '',
+          e.isError ? e.result?.content?.[0]?.text?.slice(0, 120) : '');
+      }
+      if (e.type === 'message_end' && e.message?.role === 'assistant') {
+        outcomes.push(e.message.stopReason);
+        if (e.message.stopReason === 'error') errors.push(e.message.errorMessage ?? '');
+        if (e.message.stopReason === 'stop' && JSON.stringify(e.message.content).includes(ok)) success = true;
+      }
+      if (e.type === 'auto_retry_start' && c.cancel) send({ type: 'abort_retry' });
+      if (e.type === 'response' && !e.success) break;
+      if (e.type === (omp ? 'session_settled' : 'agent_settled') ||
+          (omp && e.type === 'prompt_result' && e.sessionSettled)) { settled = true; break; }
+    }
+    const count = type => events.filter(t => t === type).length;
+    const info = `${cli}/${name} calls=${messages.length} outcomes=${outcomes} retries=${count('auto_retry_start')} settled=${settled}`;
+    assert.ok(!/Failed to load extension|Extension error/i.test(diagnostics), info + ' load failure');
+    assert.ok(settled, info);
+    assert.equal(messages.length, c.expected ?? 2, info);
+    for (const request of messages) assert.equal(JSON.stringify(request).split(task).length, 2, info + ' task missing or duplicated');
+    if (c.conflict) assert.ok(diagnostics.includes('FIXTURE_OWNER_ACTIVE'), info + ' owner lost');
+    if (omp && c.short) {
+      assert.ok(diagnostics.includes('FIXTURE_START_20000') && diagnostics.includes('FIXTURE_END_20000'), info + ' settings not restored');
+      assert.ok(!/FIXTURE_END_(?!20000)/.test(diagnostics), info + ' runtime override leaked');
+    }
+    assert.equal(JSON.parse(readFileSync(configPath,'utf8')).compaction.keepRecentTokens, 20000, info);
+    assert.equal(success, !c.stop, info);
+    assert.equal(count('tool_execution_start'), step + skippedTools, info);
+    assert.equal(count('tool_execution_end'), step + skippedTools, info);
+    if (c.partialTool) assert.equal(skippedTools, omp ? 1 : 0, info);
+    if (c.tools) assert.equal(JSON.stringify(messages.at(-1)).split(result).length, 2, info + ' missing tool result');
+    if (c.limit) {
+      assert.equal(messages[0].filter(m => m.role === 'assistant').length, 100, info + ' fixture not loaded');
+      const checkpoints = readFileSync(file, 'utf8').trim().split('\n').map(row => JSON.parse(row))
+        .filter(e => e.type === 'compaction');
+      const skip = c.noCompact || c.alias || c.noContinue;
+      assert.equal(checkpoints.length, skip || c.summaryError ? 0 : 1, info + ' checkpoints');
+      // A vision-capable OMP model can use a local snapcompact archive instead of a summary call.
+      if (omp && c.vision && !summaries) {
+        assert.ok(JSON.stringify(messages.at(-1)).includes('image_url'), info + ' missing local archive');
+      } else assert.equal(summaries > 0, !skip, info + ' expected summary activity');
+      if (!skip && !c.summaryError) assert.ok(messages.at(-1).length < messages[step].length, info + ' not reduced');
+    } else {
+      assert.equal(count('auto_compaction_start') + count('compaction_start'), 0, info);
+      for (const current of messages.slice(step + 1)) {
+        assert.ok(JSON.stringify(messages[step]) === JSON.stringify(current), info + ' changed messages');
+      }
+      if (c.cancel) assert.equal(count('auto_retry_start'), 1, info);
+      if (name === 'site') assert.ok(errors[0]?.includes(emitted[0]), info + ' request ID lost');
+      if (c.disabled || c.retries === 0 || c.partialTool || c.visible || c.conflict) {
+        assert.equal(count('auto_retry_start'), 0, info);
+        assert.ok(!errors.some(t => t.startsWith('Service temporarily unavailable:')), info);
+      }
+    }
+    console.log('PASS', info);
+  } finally {
+    if (child && child.exitCode === null && !child.signalCode) {
+      const exit = once(child, 'close');
+      child.stdin.end();
+      const timer = setTimeout(() => child.kill('SIGKILL'), 1800);
+      await exit;
+      clearTimeout(timer);
+    }
+    server.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+const cli = process.argv[2];
+assert.ok(cli === 'pi' || cli === 'omp', 'node tests/recovery-cli.mjs pi|omp [case ...]');
+for (const name of process.argv.length > 3 ? process.argv.slice(3) : Object.keys(cases)) {
+  try {
+    assert.ok(Object.hasOwn(cases, name));
+    if (!cases[name].omp || cli === 'omp') await run(cli, name, cases[name]);
+  }
+  catch (e) { process.exitCode = 1; console.error('FAIL', cli, name, e.message.slice(0, 260)); }
+}

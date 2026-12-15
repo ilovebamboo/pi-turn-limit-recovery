@@ -1,0 +1,4 @@
+{
+  "provider": "codex",
+  "baseUrl": "https://relay.example.invalid/v1"
+}
