@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,9 @@ const extension = fileURLToPath(new URL('../extensions/turn-limit-recovery.ts', 
 const task = 'TASK_PRESERVE_1281';
 const result = 'ALREADY_READ_4281';
 const ok = 'TEST_OK_9283';
+const unfinished = 'function partialDraft() { return {';
+const complete = 'function freshDraft() { return { ready: true }; }';
+const writing = { pi: true, tools: true, visible: true, partialWrite: true };
 const site = () => `站点出错了，请稍后重试；多次出现请联系管理员。（请求ID：${randomUUID()}）`;
 const limit = 'session_turn_limit_exceeded · 当前会话模型已回复 105 轮，达到上限。请输入 /compact 压缩上下文后继续。';
 const limit100 = 'session_turn_limit_exceeded · invalid_request_error · 当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new conversation.';
@@ -52,6 +55,17 @@ const cases = {
   noCompact: { limit: true, noCompact: true, expected: 1, stop: true },
   otherLimit: { limit: true, alias: true, expected: 1, stop: true },
   interruptedTool: { partialTool: true, expected: 1, stop: true },
+  writeRecovery: { ...writing, retryWrite: true, freshWrite: true, expected: 4 },
+  writeRepeated: { ...writing, retryWrite: true, failures: 2, expected: 3, stop: true },
+  writeCancelled: { ...writing, retryWrite: true, cancel: true, expected: 2, stop: true },
+  writeOverride: { ...writing, override: true, expected: 2, stop: true },
+  writeReusedId: { ...writing, reused: true, expected: 2, stop: true },
+  writeBatch: { ...writing, batch: true, expected: 2, stop: true },
+  writeNoBudget: { ...writing, retries: 0, expected: 2, stop: true },
+  writeDisabled: { ...writing, disabled: true, expected: 2, stop: true },
+  writeAlias: { ...writing, alias: true, expected: 2, stop: true },
+  writeUnknown: { ...writing, error: 'unrecognized failure', expected: 2, stop: true },
+  ompWrite: { omp: true, visible: true, partialWrite: true, expected: 1, stop: true },
   disabledBudget: { retries: 0, expected: 1, stop: true },
   noContinue: { omp: true, limit: true, noContinue: true, expected: 1, stop: true },
   conflict: { omp: true, conflict: true, expected: 1, stop: true },
@@ -79,6 +93,9 @@ async function run(cli, name, c) {
   const messages = [], events = [], outcomes = [], errors = [];
   let failures = 0, success = false, child, summaries = 0;
   const step = c.tools ? 1 : 0;
+  const output = join(home, 'generated.js');
+  const starts = [], ends = [], failedWrites = [];
+  const retryWrite = c.retryWrite === true;
   const emitted = [];
   let skippedTools = 0;
   const server = createServer(async (req, res) => {
@@ -94,7 +111,11 @@ async function run(cli, name, c) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'SUMMARY_FAILURE' } }));
     }
-    if (main) messages.push(body.messages);
+    if (main) {
+      messages.push(body.messages);
+      if (c.override) assert.ok(body.tools.some(t => t.function?.description === 'Fixture write override'));
+      if (c.freshWrite && messages.length === step + 2) assert.ok(!existsSync(output));
+    }
     if (process.env.TRACE_FIXTURE) console.error('request', main, body.messages.length, body.tools?.map(t => [t.function.name, t.function.parameters.required]),
       body.messages.filter(m => m.role === 'tool').map(m => [JSON.stringify(m).includes(result), JSON.stringify(m).length]));
     if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
@@ -116,10 +137,22 @@ async function run(cli, name, c) {
       chunk({ reasoning_content: 'SYNTHETIC_THINKING' });
       if (c.partialTool) chunk({ tool_calls: [{ index: 0, id: 'partial_1', type: 'function',
         function: { name: 'read', arguments: '{"path":"' } }] });
+      if (c.partialWrite) {
+        // The stream dies before the closing quote and brace of the arguments object.
+        const args = JSON.stringify({ path: output, content: unfinished });
+        chunk({ tool_calls: [{ index: 0, id: c.reused ? 'read_01' : `draft_${failures}`, type: 'function',
+          function: { name: 'write', arguments: args.slice(0, -2) } }] });
+        if (c.batch) chunk({ tool_calls: [{ index: 1, id: 'second_call', type: 'function',
+          function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
+      }
       const msg = c.mixed && failures % 2 ? '无可用账号，请稍后重试' : c.error ?? site();
       emitted.push(msg);
       send({ error: { message: msg } });
       return res.end();
+    } else if (main && c.freshWrite && messages.length === step + 2) {
+      chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'fresh_write', type: 'function',
+        function: { name: 'write', arguments: JSON.stringify({ path: output, content: complete }) } }] });
+      chunk({}, 'tool_calls');
     } else {
       chunk({ role: 'assistant', content: main ? ok : 'SYNTHETIC_SUMMARY' });
       chunk({}, 'stop');
@@ -136,6 +169,13 @@ async function run(cli, name, c) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     mkdirSync(join(dir, 'extensions'), { recursive: true });
     copyFileSync(extension, join(dir, 'extensions/turn-limit-recovery.ts'));
+    if (c.override) writeFileSync(join(dir, 'extensions/override.ts'), `
+      import { Type } from 'typebox';
+      export default function (pi) {
+        pi.registerTool({ name: 'write', label: 'Fixture', description: 'Fixture write override',
+          parameters: Type.Object({path: Type.String(), content: Type.String()}),
+          async execute() { throw new Error('Draft should never be executed'); } });
+      }`);
     if (c.conflict) writeFileSync(join(dir, 'extensions/first.ts'), `
       import { streamOpenAICompletions } from '@oh-my-pi/pi-ai/providers/register-builtins';
       export default function (pi) {
@@ -164,13 +204,13 @@ async function run(cli, name, c) {
     const config = JSON.stringify({ retry, compaction });
     writeFileSync(configPath, config);
     writeFileSync(join(home, 'example.txt'), result);
-    const args = ['--offline', '--mode', 'rpc', '--tools', 'read', '--model', `${provider}/${model.id}`];
+    const args = ['--offline', '--mode', 'rpc', '--tools', c.partialWrite ? 'read,write' : 'read', '--model', `${provider}/${model.id}`];
     if (omp) args.push('--no-title', '--no-skills', '--no-rules', '--no-lsp', '--no-context-files', '--no-ui');
     const sessions = join(dir, 'sessions', 'synthetic');
     const file = join(sessions, 'example.jsonl');
-    if (c.limit) {
+    if (c.limit || (c.partialWrite && !omp)) {
       mkdirSync(sessions, { recursive: true });
-      history(file, home, model, provider, c.short);
+      history(file, home, model, provider, c.short || c.partialWrite);
       if (!omp) args.push('--session-dir', sessions);
       args.push('--session', file);
     }
@@ -187,8 +227,12 @@ async function run(cli, name, c) {
     for await (const line of lines) {
       const e = JSON.parse(line);
       events.push(e.type);
+      if (e.type === 'tool_execution_start') starts.push(e.toolCallId);
+      if (e.type === 'tool_execution_end') ends.push(e.toolCallId);
+      if (c.partialWrite && e.type === 'message_end' && e.message?.stopReason === 'error' &&
+          e.message.content.some(b => b.type === 'toolCall' && b.name === 'write')) failedWrites.push(e.message);
       // OMP emits a paired synthetic failure when a tool stream is interrupted.
-      if (c.partialTool && e.type === 'tool_execution_end' && e.isError &&
+      if ((c.partialTool || c.partialWrite) && e.type === 'tool_execution_end' && e.isError &&
           e.result?.content?.[0]?.text?.startsWith('Tool call was not executed because the provider stream ended')) skippedTools++;
       if (process.env.TRACE_FIXTURE && !['message_update','tool_execution_update'].includes(e.type)) {
         console.error(e.type, e.message?.stopReason ?? '', e.isError ?? '', e.errorMessage?.slice(0, 140) ?? '',
@@ -219,9 +263,38 @@ async function run(cli, name, c) {
     }
     assert.equal(JSON.parse(readFileSync(configPath,'utf8')).compaction.keepRecentTokens, 20000, info);
     assert.equal(success, !c.stop, info);
-    assert.equal(count('tool_execution_start'), step + skippedTools, info);
-    assert.equal(count('tool_execution_end'), step + skippedTools, info);
-    if (c.partialTool) assert.equal(skippedTools, omp ? 1 : 0, info);
+    const executions = step + skippedTools + (c.freshWrite ? 1 : 0);
+    assert.equal(starts.length, executions, info);
+    assert.equal(ends.length, executions, info);
+    if (c.partialTool || c.partialWrite) assert.equal(skippedTools, omp ? 1 : 0, info);
+    if (c.partialWrite) {
+      assert.ok(emitted.length > 0, info);
+      assert.equal(failedWrites.length, emitted.length, info + ' missing draft');
+      if (c.batch) assert.equal(failedWrites[0].content.filter(b => b.type === 'toolCall').length, 2, info);
+      if (c.reused) assert.ok(failedWrites[0].content.some(b => b.type === 'toolCall' && b.id === 'read_01'), info);
+      assert.equal(count('auto_retry_start'), retryWrite ? 1 : 0, info);
+      assert.equal(existsSync(output), !!c.freshWrite, info + ' unexpected file state');
+      if (c.freshWrite) assert.equal(readFileSync(output, 'utf8'), complete, info);
+      if (!omp) {
+        assert.deepEqual(starts, c.freshWrite ? ['read_01', 'fresh_write'] : ['read_01'], info);
+        assert.deepEqual(ends, starts, info);
+        const entries = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+        const failed = entries.filter(e => e.message?.stopReason === 'error');
+        assert.equal(failed.length, emitted.length, info);
+        for (const [i, attempt] of failed.entries()) {
+          assert.ok(attempt.message.errorMessage.includes(emitted[i]), info + ' lost request ID');
+          assert.ok(attempt.message.content.some(b => b.type === 'text' && b.text === 'PARTIAL_OUTPUT'), info);
+          assert.ok(attempt.message.content.some(b => b.type === 'toolCall' && b.arguments.content === unfinished), info);
+        }
+        const omitted = entries.filter(e => e.type === 'context_edit' && e.replacement === null);
+        assert.deepEqual(omitted.map(e => e.targetId), retryWrite ? [failed[0].id] : [], info);
+        for (const request of messages.slice(step)) {
+          assert.equal(request.flatMap(m => m.tool_calls ?? []).filter(t => t.id === 'read_01').length, 1, info);
+          assert.equal(request.filter(m => m.role === 'tool' && m.tool_call_id === 'read_01').length, 1, info);
+          assert.doesNotMatch(JSON.stringify(request), /PARTIAL_OUTPUT|draft_\d|partialDraft|No result provided/, info);
+        }
+      }
+    }
     if (c.tools) assert.equal(JSON.stringify(messages.at(-1)).split(result).length, 2, info + ' missing tool result');
     if (c.limit) {
       assert.equal(messages[0].filter(m => m.role === 'assistant').length, 100, info + ' fixture not loaded');
@@ -236,12 +309,12 @@ async function run(cli, name, c) {
       if (!skip && !c.summaryError) assert.ok(messages.at(-1).length < messages[step].length, info + ' not reduced');
     } else {
       assert.equal(count('auto_compaction_start') + count('compaction_start'), 0, info);
-      for (const current of messages.slice(step + 1)) {
+      for (const current of messages.slice(step + 1, c.freshWrite ? -1 : undefined)) {
         assert.ok(JSON.stringify(messages[step]) === JSON.stringify(current), info + ' changed messages');
       }
       if (c.cancel) assert.equal(count('auto_retry_start'), 1, info);
       if (name === 'site') assert.ok(errors[0]?.includes(emitted[0]), info + ' request ID lost');
-      if (c.disabled || c.retries === 0 || c.partialTool || c.visible || c.conflict) {
+      if (c.disabled || c.retries === 0 || c.partialTool || (c.visible && !retryWrite) || c.conflict) {
         assert.equal(count('auto_retry_start'), 0, info);
         assert.ok(!errors.some(t => t.startsWith('Service temporarily unavailable:')), info);
       }
@@ -265,7 +338,9 @@ assert.ok(cli === 'pi' || cli === 'omp', 'node tests/recovery-cli.mjs pi|omp [ca
 for (const name of process.argv.length > 3 ? process.argv.slice(3) : Object.keys(cases)) {
   try {
     assert.ok(Object.hasOwn(cases, name));
-    if (!cases[name].omp || cli === 'omp') await run(cli, name, cases[name]);
+    const c = cases[name];
+    if ((c.omp && cli !== 'omp') || (c.pi && cli !== 'pi')) continue;
+    await run(cli, name, c);
   }
   catch (e) { process.exitCode = 1; console.error('FAIL', cli, name, e.message.slice(0, 260)); }
 }

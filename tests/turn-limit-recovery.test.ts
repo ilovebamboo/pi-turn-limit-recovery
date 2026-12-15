@@ -52,7 +52,7 @@ test('matches only the full temporary error with a UUID and no conflicting statu
   }
 });
 
-test('does not replay visible output, tool calls, images, unknown blocks or aborts', () => {
+test('classification alone cannot replay visible output, tool calls, images, unknown blocks or aborts', () => {
   for (const errorMessage of [site,explicitLimit]) {
     const msg = {...failure,errorMessage};
     for (const block of [{type:'text',text:'published'}, {type:'toolCall'}, {type:'image'}, {type:'unknown'}]) {
@@ -103,6 +103,113 @@ test('consecutive failures share a budget, even when the relay changes IDs or re
   for(let n=0;n<8;n++) { w.progress(); assert.equal(w.decide('capacity'),'retry'); }
   w.progress();
   assert.equal(w.decide('retry'),undefined);
+});
+
+function piFixture() {
+  const handlers = new Map<string, (event: any, context: any) => any>();
+  const branch: unknown[] = [];
+  const tools = ['read', 'edit', 'write'].map(name => ({ name, sourceInfo: {source: 'builtin', path: `builtin:${name}`} }));
+  const settings = {retry: {enabled: true, maxRetries: 3}};
+  const context = { ...ctx, sessionManager: {getBranch: () => branch} };
+  installPi({
+    getSettings: () => settings,
+    getAllTools: () => tools,
+    getActiveTools: () => tools.map(t => t.name),
+    on: (name: string, handler: (event: any, context: any) => any) => handlers.set(name, handler),
+  } as unknown as ExtensionAPI, target);
+  function emit(name: string, event: object = {}, override: object = {}) {
+    const handler = handlers.get(name);
+    assert.ok(handler, name);
+    return handler(event, {...context, ...override});
+  }
+  function draft(name = 'write', id = 'draft_1') {
+    const call = {type: 'toolCall', id, name, arguments: {path: 'local.txt'}};
+    const message = {...failure, timestamp: 100, content: [{type: 'text', text: 'Progress'}, {type: 'thinking'}, call]};
+    const update = (type: string, extra: object = {}) => emit('message_update', {
+      assistantMessageEvent: {type, partial: message, contentIndex: 2, ...extra},
+    });
+    emit('turn_start');
+    emit('message_start', {message});
+    update('text_delta', {contentIndex: 0, delta: 'Progress'});
+    update('toolcall_start');
+    update('toolcall_delta', {delta: '{"path":"local.txt"'});
+    const finish = (changes: object = {}, options: object = {}) =>
+      emit('message_end', {message: {...message, ...changes}}, options);
+    return {message, call, update, finish};
+  }
+  return {branch, tools, settings, emit, draft};
+}
+
+test('Pi regenerates only a live, unfinished file call and preserves the raw error content', () => {
+  for (const name of ['read','edit','write']) {
+    const {draft, emit} = piFixture();
+    const {message, finish} = draft(name);
+    const retried = finish();
+    assert.deepEqual(retried.message, {...message, errorMessage: `Service temporarily unavailable: ${site}`});
+    assert.equal(message.errorMessage, site);
+    assert.equal(draft(name, 'new_id').finish(), undefined);
+    emit('turn_start');
+    emit('message_end', {message: {...failure, stopReason: 'toolUse'}});
+    assert.ok(draft(name, 'next_step').finish());
+  }
+  for (const name of ['bash','send','custom']) assert.equal(piFixture().draft(name).finish(), undefined);
+  const {emit, draft} = piFixture();
+  const {message} = draft();
+  emit('agent_settled');
+  assert.equal(emit('message_end', {message}), undefined);
+});
+
+test('Pi vetoes execution, results, prior IDs, unknown tool origins and ambiguous streams', () => {
+  for (const event of ['tool_execution_start','tool_execution_update','tool_execution_end','tool_call','tool_result']) {
+    const {draft, emit} = piFixture();
+    const {finish} = draft();
+    emit(event, {toolCallId: 'draft_1'});
+    assert.equal(finish(), undefined, event);
+  }
+  for (const event of ['message_start','message_end']) {
+    const {draft, emit} = piFixture();
+    const {finish} = draft();
+    emit(event, {message: {role: 'toolResult', toolCallId: 'draft_1'}});
+    assert.equal(finish(), undefined, event);
+  }
+  for (const message of [{role:'toolResult', toolCallId:'draft_1'},
+    {role:'assistant',content:[{type:'toolCall',id:'draft_1'}]}]) {
+    const {branch, draft} = piFixture();
+    branch.push({type:'message',message});
+    assert.equal(draft().finish(), undefined);
+  }
+  const {draft, tools} = piFixture();
+  tools[2].sourceInfo.source = 'sdk';
+  assert.equal(draft().finish(), undefined);
+  tools.pop();
+  assert.equal(draft().finish(), undefined);
+  for (const event of ['toolcall_start','toolcall_end','text_delta','image_start']) {
+    const {update, finish} = piFixture().draft();
+    update(event, {delta:'late output'});
+    assert.equal(finish(), undefined, event);
+  }
+  const {update, finish} = piFixture().draft();
+  update('toolcall_delta', {contentIndex: 3});
+  assert.equal(finish(), undefined);
+});
+
+test('Pi keeps scope, retry settings and output guards on the draft exception', () => {
+  const {call} = piFixture().draft();
+  for (const change of [{timestamp:101}, {rawStopReason:'tool_calls'}, {provider:'alias'}, {api:'other'},
+    {stopReason:'aborted'}, {errorStatus:403}, {errorId:500}, {errorClassificationMessage:'conflict'},
+    {errorMessage:explicitLimit}, {errorMessage:'无可用账号，请稍后重试'}, {errorMessage:site.slice(0,-3)},
+    {content:[{type:'text',text:'Progress'}]}, ...['image','unknown','toolCall'].map(type =>
+      ({content:[{type},{type:'thinking'},call]})), ...[{id:'other'}, {arguments:{}}, {namespace:'remote'},
+      {name:'bash'}, {argumentsError:'invalid'}].map(fields => ({content:[...failure.content,{...call,...fields}]}))]) {
+    assert.equal(piFixture().draft().finish(change), undefined, JSON.stringify(change));
+  }
+  for (const options of [{signal:AbortSignal.abort()}, {hasPendingMessages:()=>true}, {sessionManager:undefined},
+    {model:{...model,baseUrl:target.baseUrl+'-other'}}, {model:{...model,id:'other'}}]) {
+    assert.equal(piFixture().draft().finish({}, options), undefined);
+  }
+  const {draft,settings} = piFixture();
+  settings.retry.maxRetries = 0;
+  assert.equal(draft().finish(), undefined);
 });
 
 test('Pi preserves the ID, delegates retries, and allows at most one compaction per run', () => {

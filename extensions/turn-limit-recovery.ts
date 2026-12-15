@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent, MessageUpdateEvent } from '@earendil-works/pi-coding-agent';
 
 type Target = { provider: string; baseUrl: string };
 type Model = Target & { id: string; api: string };
@@ -50,11 +50,14 @@ const MAX_HINTS = { probe: 1, retry: 3, capacity: 6 } as const;
 type Host = 'pi' | 'omp';
 
 export function classify(target: Target, model: Model | undefined, message: Failure, host: Host = 'pi') {
-  if (!matchesTarget(target, model) || message.provider !== model.provider || message.model !== model.id ||
-      message.api !== model.api || message.role !== 'assistant' || message.stopReason !== 'error') return;
   if (!Array.isArray(message.content) || message.content.some(block =>
     block?.type !== 'thinking' && !(block?.type === 'text' && typeof block.text === 'string' && !block.text.trim()))) return;
+  return classifyError(target, model, message, host);
+}
 
+function classifyError(target: Target, model: Model | undefined, message: Failure, host: Host) {
+  if (!matchesTarget(target, model) || message.provider !== model.provider || message.model !== model.id ||
+      message.api !== model.api || message.role !== 'assistant' || message.stopReason !== 'error') return;
   const text = message.errorMessage?.trim();
   if (!text || /context_length_exceeded|rate.limit|insufficient_quota|quota exceeded|invalid.api.key|permission denied|余额不足|额度不足|\b(?:401|402|403|429)\b|retry (?:budget exhausted|cancelled|failed)/i.test(text)) return;
   const status = message.errorStatus;
@@ -116,21 +119,101 @@ export default function turnLimitRecovery(pi: ExtensionAPI | OmpAPI) {
   installPi(pi, target);
 }
 
+type PiAssistant = Extract<MessageEndEvent['message'], { role: 'assistant' }>;
+
+// Pi ends an errored turn before dispatching its tools. Require a live, unfinished
+// local call as well as that host guarantee. Never save or run its argument bytes.
+class PiTurn {
+  started?: number;
+  committed = false;
+  blocked = false;
+  private draft?: { index: number; id: string; name: string; sawArguments: boolean };
+
+  observe(event: MessageUpdateEvent['assistantMessageEvent']) {
+    if (this.blocked) return;
+    const output = hasOutput(event);
+    this.committed ||= output;
+    if (event.type === 'toolcall_start') {
+      const block = event.partial?.content?.[event.contentIndex];
+      if (this.started === undefined || this.draft || block?.type !== 'toolCall' ||
+          typeof block.id !== 'string' || !block.id.trim() ||
+          !['read', 'edit', 'write'].includes(block.name)) {
+        this.blocked = true;
+        return;
+      }
+      this.draft = { index: event.contentIndex, id: block.id, name: block.name, sawArguments: false };
+    } else if (event.type === 'toolcall_delta') {
+      const block = event.partial?.content?.[event.contentIndex];
+      if (!this.draft || event.contentIndex !== this.draft.index || block?.type !== 'toolCall' ||
+          block.id !== this.draft.id || block.name !== this.draft.name) this.blocked = true;
+      else if (event.delta) this.draft.sawArguments = true;
+    } else if (event.type === 'toolcall_end' || event.type.startsWith('image_') ||
+        (this.draft && output)) this.blocked = true;
+  }
+
+  canRegenerate(pi: ExtensionAPI, ctx: ExtensionContext, message: PiAssistant): boolean {
+    const draft = this.draft;
+    if (!draft?.sawArguments || message.timestamp !== this.started ||
+        message.rawStopReason !== undefined || !Array.isArray(message.content) ||
+        draft.index !== message.content.length - 1) return false;
+    const call = message.content[draft.index];
+    if (call?.type !== 'toolCall' || call.id !== draft.id || call.name !== draft.name ||
+        call.namespace !== undefined || call.argumentsError !== undefined ||
+        typeof call.arguments?.path !== 'string' || !call.arguments.path.trim()) return false;
+    if (message.content.slice(0, -1).some(b => b?.type !== 'thinking' &&
+        !(b?.type === 'text' && typeof b.text === 'string'))) return false;
+    try {
+      const source = pi.getAllTools().find(t => t.name === call.name)?.sourceInfo;
+      if (source?.source !== 'builtin' || source.path !== `builtin:${call.name}` ||
+          !pi.getActiveTools().includes(call.name)) return false;
+      // message_end precedes persistence. A matching call or result on the branch
+      // already belongs to an earlier attempt and makes this ID ambiguous.
+      return !ctx.sessionManager.getBranch().some(entry => {
+        if (entry.type !== 'message') return false;
+        const m = entry.message;
+        return (m.role === 'toolResult' && m.toolCallId === call.id) ||
+          (m.role === 'assistant' && m.content.some(b => b.type === 'toolCall' && b.id === call.id));
+      });
+    } catch { return false; }
+  }
+}
+
 export function installPi(pi: ExtensionAPI, target: Target) {
   let budget = new RecoveryWindow();
-  let committed = false;
+  let turn = new PiTurn();
   let pending: { model: string; timestamp: number } | undefined;
-  pi.on('agent_settled', () => { budget = new RecoveryWindow(); pending = undefined; committed = false; });
-  pi.on('message_start', ({ message }) => { if (message.role === 'assistant') committed = false; });
-  pi.on('message_update', ({ assistantMessageEvent }) => { committed ||= hasOutput(assistantMessageEvent); });
+  pi.on('agent_settled', () => { budget = new RecoveryWindow(); pending = undefined; turn = new PiTurn(); });
+  pi.on('turn_start', () => { turn = new PiTurn(); });
+  pi.on('message_start', ({ message }) => {
+    if (message.role === 'toolResult') turn.blocked = true;
+    if (message.role !== 'assistant') return;
+    if (turn.started !== undefined) turn.blocked = true;
+    turn.started = message.timestamp;
+  });
+  pi.on('message_update', ({ assistantMessageEvent }) => turn.observe(assistantMessageEvent));
+  const blockReplay = () => { turn.blocked = true; };
+  pi.on('tool_execution_start', blockReplay);
+  pi.on('tool_execution_update', blockReplay);
+  pi.on('tool_execution_end', blockReplay);
+  pi.on('tool_call', blockReplay);
+  pi.on('tool_result', blockReplay);
   // Once native compaction starts, it owns the result, including cancellation or failure.
   pi.on('session_before_compact', () => { pending = undefined; });
   pi.on('message_end', ({ message }, ctx) => {
     pending = undefined;
+    if (message.role === 'toolResult') blockReplay();
     if (message.role !== 'assistant' || !matchesTarget(target, ctx.model)) return;
     if (message.stopReason !== 'error') { budget.progress(); return; }
-    if (committed || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
-    const action = budget.decide(classify(target, ctx.model, message));
+    if (turn.blocked || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
+    let hint: ReturnType<typeof classify>;
+    if (turn.committed) {
+      if (!SITE_ERROR.test(message.errorMessage?.trim() ?? '') ||
+          classifyError(target, ctx.model, message, 'pi') !== 'retry' || !turn.canRegenerate(pi, ctx, message)) return;
+      hint = 'probe'; // One native retry from the last valid state, within the shared budget.
+    } else {
+      hint = classify(target, ctx.model, message);
+    }
+    const action = budget.decide(hint);
     if (!action) return;
     const { retry, compaction } = pi.getSettings();
     if (action === 'retry') {

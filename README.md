@@ -4,6 +4,8 @@
 
 本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。仓库包含 `package.json`，其中同时声明了 Pi 的 `pi.extensions` 和 OMP 的 `omp.extensions`。两端可以分别使用各自的原生 Git 插件管理命令。没有有效白名单时插件不会启用。
 
+**1.1.0 新增 Pi 文件工具中断恢复。** 如果中转在生成文件工具调用时返回带请求 ID 的中文站点错误，Pi 可以从上次有效的上下文重试一次。插件不会执行中断的参数。已有白名单无需修改。
+
 ## 原生插件安装、更新和卸载
 
 在终端中按需执行对应命令。每个 CLI 可以独立安装和卸载。**从手动复制版迁移时**，先把相应的 `~/.pi/agent/extensions/turn-limit-recovery.ts` 或 `~/.omp/agent/extensions/turn-limit-recovery.ts` 备份并移出扩展目录，避免重复加载。原生命令只管理通过该 CLI 安装的包。
@@ -78,7 +80,7 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 
 提供商 ID、完整地址、`openai-completions` API 和当前模型都要匹配。地址允许末尾的 `/`。即使另一个提供商共用同一地址，也不在范围内。模型名称没有固定列表。
 
-插件只补充最终失败的助手回复，允许空内容、空白文本或思考块。当本次失败的回复已输出正文、工具调用、图片或未知内容块，或检测到取消或待处理输入时，插件跳过恢复。正常回答中引用错误文字不会触发。鉴权、余额、限流、冲突的错误状态、已耗尽的重试预算和未识别的错误保留给宿主处理。
+以下常规规则只处理空内容、空白文本或思考块的失败回复。已有正文或工具调用时，只有下文列出的 Pi 文件工具场景可以例外。图片、未知内容块、主动取消或待处理输入都会阻止插件介入。正常回答中引用错误文字不会触发。鉴权、余额、限流、冲突的错误状态、已耗尽的重试预算和未识别的错误保留给宿主处理。
 
 | 错误类型 | 插件的处理 |
 | --- | --- |
@@ -91,6 +93,19 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 两端沿用各自的重试开关、次数、退避和取消机制。关闭 `retry.enabled` 或把 `retry.maxRetries` 设为 0 会停止插件的重试提示。等待时可用当前 CLI 的取消操作，RPC 测试使用 `abort_retry`。压缩由 `compaction.enabled` 控制，OMP 还要求 `compaction.autoContinue` 开启。
 
 不同错误共用连续失败计数，成功推进后重置。每次运行最多补充 12 个重试提示。实际重试受宿主预算约束。例如宿主最多重试 3 次时，即使插件允许 6 次，宿主也可以在 3 次后停止。SDK、原生重试、模型回退和压缩方法切换由宿主独立管理，提示数不能用作 HTTP 请求总数。插件不改变全局重试上限。
+
+### Pi 文件工具中断恢复
+
+Pi 1.6.1 在 `stopReason=error` 时结束本轮，跳过工具执行。针对带完整请求 UUID 的“站点出错了”错误，插件允许文件调用前有文字或思考块。以下条件必须同时满足。
+
+- 本次回复只生成一个工具调用，位于末尾，且是当前启用的 Pi 内置 `read`、`edit` 或 `write`。同名扩展工具、命令和多个调用都跳过。
+- 插件实时观察到调用开始和参数片段，路径非空，调用 ID、名称、位置与最终记录一致。尚未收到 `toolcall_end` 或上游结束原因。
+- 本轮没有工具执行或结果事件，当前会话分支没有使用过该调用 ID。无法核对时跳过。
+- 这是连续失败中的第一次，重试已开启且仍有预算。连续发生两次此类中断时，第二次会停下。
+
+Pi 把失败回复留在本地记录中，从重试请求中移除该回复，保留之前已经完成的工具调用和结果。模型重新生成下一步，可能再次显示进度文字。插件不补全、不执行截断参数，也不自动重试已经停止的历史任务。
+
+OMP 使用独立的工具执行和结果配对机制。插件在转发流时还无法确认执行状态，因此遇到带工具调用的错误仍交给 OMP 自己处理。
 
 ## 两端实现和限制
 
@@ -112,7 +127,9 @@ python3 tests/turn-limit-recovery-rpc.py
 tsc --noEmit --target ES2023 --module NodeNext --moduleResolution NodeNext --strict --skipLibCheck --allowImportingTsExtensions extensions/turn-limit-recovery.ts tests/turn-limit-recovery.test.ts
 ```
 
-本版通过 8 项单元测试、Pi 34 项与 OMP 36 项 Node RPC 场景、8 项 Pi Python RPC 场景和严格类型检查。部分场景交叉覆盖。OMP 的虚拟模块由实际 CLI 运行测试验证。快速复测可运行 `node tests/recovery-cli.mjs omp site tools vision visionShort shortRepeat cancel conflict`。
+本版通过 11 项单元测试、Pi 44 项与 OMP 37 项 Node RPC 场景、8 项 Pi Python RPC 场景和严格类型检查。部分场景交叉覆盖。OMP 的虚拟模块由实际 CLI 运行测试验证。快速复测可运行 `node tests/recovery-cli.mjs omp site tools vision visionShort shortRepeat cancel conflict ompWrite`。
+
+运行 `node tests/recovery-cli.mjs pi writeRecovery writeRepeated writeCancelled writeOverride writeReusedId writeBatch` 可复测文件调用中断。`writeRecovery` 先读取临时文件，再模拟输出进度文字后写入中断。测试检查重试请求与上一次请求的消息一致，已完成的读取只执行一次，截断参数没有执行，最终文件来自一次全新的完整写入。
 
 `vision` 与 `visionShort` 使用声明支持文本和图片的模拟模型，先读取临时文件，再返回 HTTP 400 的 100 轮上限。测试检查压缩记录、实际续跑请求、原任务与工具结果各出现一次、读取只执行一次。这些测试不验证真实中转的服务端行为、图片识别质量或所有工具操作的幂等性。
 
@@ -129,7 +146,7 @@ tsc --noEmit --target ES2023 --module NodeNext --moduleResolution NodeNext --str
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent, MessageUpdateEvent } from '@earendil-works/pi-coding-agent';
 
 type Target = { provider: string; baseUrl: string };
 type Model = Target & { id: string; api: string };
@@ -177,11 +194,14 @@ const MAX_HINTS = { probe: 1, retry: 3, capacity: 6 } as const;
 type Host = 'pi' | 'omp';
 
 export function classify(target: Target, model: Model | undefined, message: Failure, host: Host = 'pi') {
-  if (!matchesTarget(target, model) || message.provider !== model.provider || message.model !== model.id ||
-      message.api !== model.api || message.role !== 'assistant' || message.stopReason !== 'error') return;
   if (!Array.isArray(message.content) || message.content.some(block =>
     block?.type !== 'thinking' && !(block?.type === 'text' && typeof block.text === 'string' && !block.text.trim()))) return;
+  return classifyError(target, model, message, host);
+}
 
+function classifyError(target: Target, model: Model | undefined, message: Failure, host: Host) {
+  if (!matchesTarget(target, model) || message.provider !== model.provider || message.model !== model.id ||
+      message.api !== model.api || message.role !== 'assistant' || message.stopReason !== 'error') return;
   const text = message.errorMessage?.trim();
   if (!text || /context_length_exceeded|rate.limit|insufficient_quota|quota exceeded|invalid.api.key|permission denied|余额不足|额度不足|\b(?:401|402|403|429)\b|retry (?:budget exhausted|cancelled|failed)/i.test(text)) return;
   const status = message.errorStatus;
@@ -243,21 +263,101 @@ export default function turnLimitRecovery(pi: ExtensionAPI | OmpAPI) {
   installPi(pi, target);
 }
 
+type PiAssistant = Extract<MessageEndEvent['message'], { role: 'assistant' }>;
+
+// Pi ends an errored turn before dispatching its tools. Require a live, unfinished
+// local call as well as that host guarantee. Never save or run its argument bytes.
+class PiTurn {
+  started?: number;
+  committed = false;
+  blocked = false;
+  private draft?: { index: number; id: string; name: string; sawArguments: boolean };
+
+  observe(event: MessageUpdateEvent['assistantMessageEvent']) {
+    if (this.blocked) return;
+    const output = hasOutput(event);
+    this.committed ||= output;
+    if (event.type === 'toolcall_start') {
+      const block = event.partial?.content?.[event.contentIndex];
+      if (this.started === undefined || this.draft || block?.type !== 'toolCall' ||
+          typeof block.id !== 'string' || !block.id.trim() ||
+          !['read', 'edit', 'write'].includes(block.name)) {
+        this.blocked = true;
+        return;
+      }
+      this.draft = { index: event.contentIndex, id: block.id, name: block.name, sawArguments: false };
+    } else if (event.type === 'toolcall_delta') {
+      const block = event.partial?.content?.[event.contentIndex];
+      if (!this.draft || event.contentIndex !== this.draft.index || block?.type !== 'toolCall' ||
+          block.id !== this.draft.id || block.name !== this.draft.name) this.blocked = true;
+      else if (event.delta) this.draft.sawArguments = true;
+    } else if (event.type === 'toolcall_end' || event.type.startsWith('image_') ||
+        (this.draft && output)) this.blocked = true;
+  }
+
+  canRegenerate(pi: ExtensionAPI, ctx: ExtensionContext, message: PiAssistant): boolean {
+    const draft = this.draft;
+    if (!draft?.sawArguments || message.timestamp !== this.started ||
+        message.rawStopReason !== undefined || !Array.isArray(message.content) ||
+        draft.index !== message.content.length - 1) return false;
+    const call = message.content[draft.index];
+    if (call?.type !== 'toolCall' || call.id !== draft.id || call.name !== draft.name ||
+        call.namespace !== undefined || call.argumentsError !== undefined ||
+        typeof call.arguments?.path !== 'string' || !call.arguments.path.trim()) return false;
+    if (message.content.slice(0, -1).some(b => b?.type !== 'thinking' &&
+        !(b?.type === 'text' && typeof b.text === 'string'))) return false;
+    try {
+      const source = pi.getAllTools().find(t => t.name === call.name)?.sourceInfo;
+      if (source?.source !== 'builtin' || source.path !== `builtin:${call.name}` ||
+          !pi.getActiveTools().includes(call.name)) return false;
+      // message_end precedes persistence. A matching call or result on the branch
+      // already belongs to an earlier attempt and makes this ID ambiguous.
+      return !ctx.sessionManager.getBranch().some(entry => {
+        if (entry.type !== 'message') return false;
+        const m = entry.message;
+        return (m.role === 'toolResult' && m.toolCallId === call.id) ||
+          (m.role === 'assistant' && m.content.some(b => b.type === 'toolCall' && b.id === call.id));
+      });
+    } catch { return false; }
+  }
+}
+
 export function installPi(pi: ExtensionAPI, target: Target) {
   let budget = new RecoveryWindow();
-  let committed = false;
+  let turn = new PiTurn();
   let pending: { model: string; timestamp: number } | undefined;
-  pi.on('agent_settled', () => { budget = new RecoveryWindow(); pending = undefined; committed = false; });
-  pi.on('message_start', ({ message }) => { if (message.role === 'assistant') committed = false; });
-  pi.on('message_update', ({ assistantMessageEvent }) => { committed ||= hasOutput(assistantMessageEvent); });
+  pi.on('agent_settled', () => { budget = new RecoveryWindow(); pending = undefined; turn = new PiTurn(); });
+  pi.on('turn_start', () => { turn = new PiTurn(); });
+  pi.on('message_start', ({ message }) => {
+    if (message.role === 'toolResult') turn.blocked = true;
+    if (message.role !== 'assistant') return;
+    if (turn.started !== undefined) turn.blocked = true;
+    turn.started = message.timestamp;
+  });
+  pi.on('message_update', ({ assistantMessageEvent }) => turn.observe(assistantMessageEvent));
+  const blockReplay = () => { turn.blocked = true; };
+  pi.on('tool_execution_start', blockReplay);
+  pi.on('tool_execution_update', blockReplay);
+  pi.on('tool_execution_end', blockReplay);
+  pi.on('tool_call', blockReplay);
+  pi.on('tool_result', blockReplay);
   // Once native compaction starts, it owns the result, including cancellation or failure.
   pi.on('session_before_compact', () => { pending = undefined; });
   pi.on('message_end', ({ message }, ctx) => {
     pending = undefined;
+    if (message.role === 'toolResult') blockReplay();
     if (message.role !== 'assistant' || !matchesTarget(target, ctx.model)) return;
     if (message.stopReason !== 'error') { budget.progress(); return; }
-    if (committed || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
-    const action = budget.decide(classify(target, ctx.model, message));
+    if (turn.blocked || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
+    let hint: ReturnType<typeof classify>;
+    if (turn.committed) {
+      if (!SITE_ERROR.test(message.errorMessage?.trim() ?? '') ||
+          classifyError(target, ctx.model, message, 'pi') !== 'retry' || !turn.canRegenerate(pi, ctx, message)) return;
+      hint = 'probe'; // One native retry from the last valid state, within the shared budget.
+    } else {
+      hint = classify(target, ctx.model, message);
+    }
+    const action = budget.decide(hint);
     if (!action) return;
     const { retry, compaction } = pi.getSettings();
     if (action === 'retry') {
