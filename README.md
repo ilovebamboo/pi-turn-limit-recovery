@@ -23,39 +23,38 @@
 
 ### Pi CLI
 
+用 Pi 的包管理器安装。
+
 ```sh
-# 安装
 pi install git:github.com/ilovebamboo/pi-turn-limit-recovery
-
-# 查看已配置的 Pi 包
-pi list
-
-# 更新这个 Git 包到远端默认分支的最新提交
-pi update git:github.com/ilovebamboo/pi-turn-limit-recovery
-
-# 卸载这个包。白名单文件会保留
-pi remove git:github.com/ilovebamboo/pi-turn-limit-recovery
 ```
 
-安装、更新或卸载后，在空闲的 Pi 会话中执行 `/reload` 或启动新进程。更新这个插件需要带上 Git 来源，单独执行 `pi update` 会更新 Pi 本身。
+| 操作 | 终端命令 |
+| --- | --- |
+| 查看已配置的包 | `pi list` |
+| 启用或停用扩展 | `pi config`，在交互界面中切换此扩展 |
+| 更新插件 | `pi update git:github.com/ilovebamboo/pi-turn-limit-recovery` |
+| 卸载插件 | `pi remove git:github.com/ilovebamboo/pi-turn-limit-recovery` |
+
+更改后，在空闲的 Pi 会话中执行 `/reload` 或启动新进程。更新插件需要带上 Git 来源，单独执行 `pi update` 会更新 Pi 本身。
 
 ### OMP CLI
 
+用 OMP 的插件管理器安装。
+
 ```sh
-# 安装
 omp plugin install github:ilovebamboo/pi-turn-limit-recovery
-
-# 查看已安装的 OMP 插件
-omp plugin list
-
-# 根据已记录的 Git 来源更新
-omp plugin upgrade pi-turn-limit-recovery
-
-# 卸载这个插件。白名单文件会保留
-omp plugin uninstall pi-turn-limit-recovery
 ```
 
-安装、更新或卸载后，等当前任务结束再重启 OMP。`/reload-plugins` 不刷新扩展钩子。要继续原会话，可在原工作目录运行 `omp --resume`。`--no-tools` 或 `--no-extensions` 会影响插件加载。
+| 操作 | 终端命令 |
+| --- | --- |
+| 查看已安装的插件 | `omp plugin list` |
+| 停用插件 | `omp plugin disable pi-turn-limit-recovery` |
+| 重新启用 | `omp plugin enable pi-turn-limit-recovery` |
+| 更新插件 | `omp plugin upgrade pi-turn-limit-recovery` |
+| 卸载插件 | `omp plugin uninstall pi-turn-limit-recovery` |
+
+更改后，等当前任务结束再重启 OMP。`/reload-plugins` 不刷新扩展钩子。要继续原会话，可在原工作目录运行 `omp --resume`。`--no-tools` 或 `--no-extensions` 会影响插件加载。
 
 ### 手动安装方式
 
