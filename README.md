@@ -2,11 +2,15 @@
 
 `extensions/turn-limit-recovery.ts` 是两端共用的唯一插件入口。它在指定中转返回已知错误时，向当前 CLI 提供重试或压缩提示。普通故障重试沿用原任务上下文。只有明确的轮次上限才触发插件的压缩恢复。插件不会按第 100 次请求定时压缩，也不会发送额外的用户消息。
 
-本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。两端的扩展目录和加载方式不同。**从旧 Pi 版本升级时，先配置白名单，再替换插件。没有有效配置时两端都不启用。**
+本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。仓库包含 `package.json`，其中同时声明了 Pi 的 `pi.extensions` 和 OMP 的 `omp.extensions`。两端可以分别使用各自的原生 Git 插件管理命令。没有有效白名单时插件不会启用。
 
-## 安装与升级
+## 原生插件安装、更新和卸载
 
-1. 在解压目录中打开 `config.example.json`。把示例复制到 `~/.config/pi-turn-limit-recovery.json`，在本机副本中填入实际的提供商 ID 和完整 API 基础地址。保留路径和端口，不要填写密钥、用户名、密码、查询参数或 URL 片段。两端共用这一份文件，当前只接受一组目标。
+在终端中按需执行对应命令。每个 CLI 可以独立安装和卸载。**从手动复制版迁移时**，先把相应的 `~/.pi/agent/extensions/turn-limit-recovery.ts` 或 `~/.omp/agent/extensions/turn-limit-recovery.ts` 备份并移出扩展目录，避免重复加载。原生命令只管理通过该 CLI 安装的包。
+
+### 首次配置
+
+两个 CLI 共用 `~/.config/pi-turn-limit-recovery.json`，已有有效配置可直接沿用。首次使用时创建此文件，按 [示例配置](config.example.json) 填写真实提供商 ID 和完整 API 基础地址。保留端口和路径，勿填写密钥、用户名、密码、查询参数或 URL 片段。插件目前支持一组目标。
 
 ```json
 {
@@ -15,18 +19,55 @@
 }
 ```
 
-2. 首次安装可以在解压目录执行下面的命令。`cp -n` 会保留已有的同名文件。若要升级，请先把旧版备份到扩展目录之外，再用包中的同名文件替换。只使用其中一个 CLI 时，复制到相应目录即可。自定义了 agent 目录或使用独立配置档案时，请按实际位置调整路径。
+包管理器不会创建或删除这个文件。配置缺失或地址仍为示例值时，安装可以成功，实际请求不会触发恢复。
+
+### Pi CLI
 
 ```sh
-mkdir -p "$HOME/.config" "$HOME/.pi/agent/extensions" "$HOME/.omp/agent/extensions"
-cp -n config.example.json "$HOME/.config/pi-turn-limit-recovery.json"
+# 安装
+pi install git:github.com/ilovebamboo/pi-turn-limit-recovery
+
+# 查看已配置的 Pi 包
+pi list
+
+# 更新这个 Git 包到远端默认分支的最新提交
+pi update git:github.com/ilovebamboo/pi-turn-limit-recovery
+
+# 卸载这个包。白名单文件会保留
+pi remove git:github.com/ilovebamboo/pi-turn-limit-recovery
+```
+
+安装、更新或卸载后，在空闲的 Pi 会话中执行 `/reload` 或启动新进程。更新这个插件需要带上 Git 来源，单独执行 `pi update` 会更新 Pi 本身。
+
+### OMP CLI
+
+```sh
+# 安装
+omp plugin install github:ilovebamboo/pi-turn-limit-recovery
+
+# 查看已安装的 OMP 插件
+omp plugin list
+
+# 根据已记录的 Git 来源更新
+omp plugin upgrade pi-turn-limit-recovery
+
+# 卸载这个插件。白名单文件会保留
+omp plugin uninstall pi-turn-limit-recovery
+```
+
+安装、更新或卸载后，等当前任务结束再重启 OMP。`/reload-plugins` 不刷新扩展钩子。要继续原会话，可在原工作目录运行 `omp --resume`。`--no-tools` 或 `--no-extensions` 会影响插件加载。
+
+### 手动安装方式
+
+仅在没有使用上述包管理命令时，从仓库根目录按需复制入口文件。升级时先备份旧版并移出扩展目录，卸载时移走对应文件，再按上面的方式重新加载。
+
+```sh
+mkdir -p "$HOME/.pi/agent/extensions" "$HOME/.omp/agent/extensions"
 cp -n extensions/turn-limit-recovery.ts "$HOME/.pi/agent/extensions/"
 cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 ```
 
-3. 确认本机白名单已改成真实目标。Pi 可在空闲时执行 `/reload` 或启动新进程。**OMP 需要重启进程。** OMP 19.6.1 的 `/reload-plugins` 不刷新扩展钩子。正常退出旧进程后，可以在原工作目录运行 `omp --resume` 选择原会话。避免用多个进程同时操作同一会话。OMP 的 `--no-tools` 或关闭扩展发现会影响插件加载。
-
-4. 停用时，将插件移出对应的扩展目录，再按上一步重新加载。移走共享白名单并重新加载可以同时停用两端。更换目标或更改 API 类型后，请重新加载，两端均无需更改默认模型。
+使用自定义 agent 目录或独立配置档案时，按实际位置调整路径。
 
 ## 已经停下的任务
 

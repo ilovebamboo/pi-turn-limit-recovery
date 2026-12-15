@@ -1,0 +1,23 @@
+{
+  "name": "pi-turn-limit-recovery",
+  "version": "1.0.0",
+  "description": "Recover from explicit conversation turn limits and transient relay failures in Pi and OMP.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ilovebamboo/pi-turn-limit-recovery.git"
+  },
+  "keywords": ["pi-package", "omp-plugin"],
+  "pi": {
+    "extensions": ["./extensions/turn-limit-recovery.ts"]
+  },
+  "omp": {
+    "extensions": ["./extensions/turn-limit-recovery.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": { "optional": true }
+  }
+}
