@@ -47,11 +47,12 @@ const SITE_ERROR = /^站点出错了，请稍后重试；多次出现请联系�
 
 const BUSY = /^(?:账号并发窗口已满，请稍后重试或提高并发上限|无可用账号，请稍后重试|gateway_concurrency_limit · response\.failed · Concurrency limit exceeded for account, please retry later)$/i;
 const H2 = /^(?:upstream_http2_stream_error · )?Upstream HTTP\/2 stream failed$/i;
+const MODEL_PAUSED = /^400 invalid_request_error · ([a-z0-9][a-z0-9._/-]*) 暂停供应，恢复时间另行通知，请先切换到 ([a-z0-9][a-z0-9._/-]*) 继续使用（Codex 输入 \/model）。 \1 is paused until further notice; please switch to \2\. \(type=upstream_error param=upstream_400\)(?:\r?\nraw-http-request=[^\r\n]+)?$/;
 const INTERRUPTED = /^Generation did not complete: the upstream response was interrupted\. This site started transmitting a response, but it may contain only status information\. No automatic retry was made after that to avoid duplicate output or tool execution\. Check existing content and tool execution status before retrying\. \(request id: [a-z0-9_-]{16,80}\)$/i;
 const GATEWAY = /^(?:HTTP )?(52[01245]|530)(?:[ :]+Upstream returned status \1(?: \(type=upstream_error param=upstream_\1\))?|: \{"code":"upstream_\1","message":"Upstream returned status \1","type":"upstream_error"\})?$/i;
 const RESUME_DELAYS = [3000, 5000, 8000, 10000, 10000, 10000];
 const RESUME_PROMPT = 'Continue from the interrupted response. Keep completed work and do not repeat text or actions already delivered.';
-const MAX_HINTS = { probe: 1, retry: 3, capacity: 6, resume: RESUME_DELAYS.length } as const;
+const MAX_HINTS = { probe: 1, retry: 3, relay: 3, capacity: 6, resume: RESUME_DELAYS.length } as const;
 type RecoveryHint = keyof typeof MAX_HINTS | 'compact' | undefined;
 type Host = 'pi' | 'omp';
 
@@ -64,6 +65,13 @@ export function classify(target: Target, model: Model | undefined, message: Fail
 // OMP 19.6.1 encodes Class | Transient separately from HTTP status codes.
 const OMP_TRANSIENT = 0x1000 | 0x20000;
 const UPSTREAM_FAILED = /^(?:upstream_error · )?Upstream request failed$/;
+const PREMATURE = 'Upstream stream ended prematurely; safe to retry';
+
+function isTransientUpstream(message: Failure, text: string) {
+  return message.errorStatus === 502
+    ? message.errorId === OMP_TRANSIENT && text === `${PREMATURE} (status 502)`
+    : message.errorStatus === undefined && UPSTREAM_FAILED.test(text);
+}
 
 function classifyError(target: Target, model: Model | undefined, message: Failure, host: Host, committed = false): RecoveryHint {
   if (!matchesTarget(target, model) || message.provider !== model.provider || message.model !== model.id ||
@@ -74,9 +82,9 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
   if (message.errorClassificationMessage && message.errorClassificationMessage !== text) return;
   const http2 = host === 'omp' && H2.test(text);
   if (committed || http2) {
-    if (host !== 'omp' || status !== undefined || message.rawStopReason != null ||
+    if (host !== 'omp' || message.rawStopReason != null ||
         (message.errorId !== undefined && message.errorId !== 0 && message.errorId !== OMP_TRANSIENT) ||
-        (!http2 && !UPSTREAM_FAILED.test(text)) || !Array.isArray(message.content)) return;
+        (http2 ? status !== undefined : !isTransientUpstream(message, text)) || !Array.isArray(message.content)) return;
     // classify() already checked uncommitted content. OMP needs a retry hint
     // for HTTP/2 even when the stream failed before the first visible token.
     if (!committed) return 'resume';
@@ -88,6 +96,17 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
       else if (block?.type !== 'thinking') return;
     }
     return visible || (http2 && tool) ? 'resume' : undefined;
+  }
+  // This mixed relay can reject one upstream account while another can serve
+  // the same model. Never act on its suggested replacement model.
+  // A missing endpoint, an unknown model or any conflicting status stays terminal.
+  if (host === 'omp' && message.rawStopReason == null) {
+    if (status === 400 && message.errorId === 400 && MODEL_PAUSED.exec(text)?.[1] === model.id) return 'relay';
+    if (status === 404 && message.errorId === 404) {
+      const detail = `Model "${model.id}" is not supported by any configured account in this group (type=upstream_error param=upstream_404`;
+      if (text === `404 model_not_found · ${detail})` || text === `404 ${detail} code=model_not_found)`) return 'relay';
+    }
+    if (status === undefined && !message.errorId && text === 'bad_response_status_code · openai_error') return 'relay';
   }
   if ((status === undefined || status === 400) && (!message.errorId || message.errorId === 400) &&
       !/^(?:HTTP\s+)?(?!400\b)[45]\d\d\b/i.test(text) && hasTurnLimitGuidance(text)) return 'compact';
@@ -102,7 +121,7 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
   }
   if (status !== undefined || message.errorId) return;
   if (BUSY.test(text)) return 'capacity';
-  if (SITE_ERROR.test(text) || text === 'Upstream stream ended prematurely; safe to retry') return 'retry';
+  if (SITE_ERROR.test(text) || text === PREMATURE) return 'retry';
   if (host === 'omp' && text === 'Stream ended without finish_reason') return 'retry';
   if (text === '请求 OpenAI Responses API 失败' || INTERRUPTED.test(text)) return 'probe';
 }
@@ -512,16 +531,20 @@ async function installOmp(omp: OmpAPI, target: Target) {
           const hint = committed ? classifyError(target, current, error, 'omp', true) : classify(target, current, error, 'omp');
           // OMP can retry empty, thinking-only and proven unexecuted tool turns.
           // Pace those requests without scheduling another retry or changing the host's budget.
-          const nativeRetry = !hint && error.errorStatus === undefined && error.errorId === OMP_TRANSIENT &&
-            UPSTREAM_FAILED.test(error.errorMessage?.trim() ?? '');
+          const nativeRetry = !hint && error.errorId === OMP_TRANSIENT &&
+            isTransientUpstream(error, error.errorMessage?.trim() ?? '');
           if (committed && !hint && !nativeRetry) return error;
           const limit = Number(setting('retry.maxRetries'));
           if (hint !== 'compact' && (!setting('retry.enabled') || !limit)) return error;
-          const action = window.decide(hint, hint === 'resume' ? limit : Infinity);
-          if (nativeRetry || (action && hint === 'resume')) {
+          const paced = hint === 'resume' || hint === 'relay';
+          const action = window.decide(hint, paced ? limit : Infinity);
+          if (nativeRetry || (action && paced)) {
             const delay = RESUME_DELAYS[Math.min(streak++, RESUME_DELAYS.length - 1)];
             pending = { session, model: model.id, after: performance.now() + delay };
             if (nativeRetry) return error;
+            // OMP treats these HTTP 400/404 relay errors as terminal even with a
+            // textual retry prefix. Preserve the status, model and diagnostic.
+            if (hint === 'relay') return { ...error, errorId: OMP_TRANSIENT };
             if (!committed) return normalized(error, 'retry');
             if (!error.content.some(block => block.type === 'toolCall')) {
               pending.textTurn = error;

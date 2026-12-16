@@ -23,10 +23,34 @@ const limit100 = 'session_turn_limit_exceeded · invalid_request_error · 当前
 const uncertain = 'Generation did not complete: the upstream response was interrupted. This site started transmitting a response, but it may contain only status information. No automatic retry was made after that to avoid duplicate output or tool execution. Check existing content and tool execution status before retrying. (request id: synthetic-request-000000000000000000000)';
 const upstream = { omp: true, error: 'Upstream request failed' };
 const interrupted = { ...upstream, visible: true, resume: true };
+const premature502 = { omp: true, paced: true, error: 'Upstream stream ended prematurely; safe to retry (status 502)' };
+const prematureText = { ...premature502, visible: true, resume: true };
 const http2 = { omp: true, paced: true, error: 'Upstream HTTP/2 stream failed' };
 const http2Text = { ...http2, error: 'upstream_http2_stream_error · Upstream HTTP/2 stream failed', visible: true, resume: true };
+const badResponse = { omp: true, paced: true, error: 'bad_response_status_code · openai_error' };
+const groupMissing = { omp: true, paced: true, groupMissing: true };
+const paused = { omp: true, paced: true, paused: true };
 const cases = {
   site: {},
+  paused,
+  pausedTools: { ...paused, tools: true, expected: 3 },
+  pausedRepeated: { ...paused, failures: 2, expected: 3 },
+  pausedStop: { ...paused, failures: 6, expected: 4, stop: true },
+  pausedBudget: { ...paused, retries: 1, failures: 3, expected: 2, stop: true },
+  pausedCancel: { ...paused, abortWait: true, expected: 1, stop: true },
+  pausedDisabled: { ...paused, disabled: true, expected: 1, stop: true },
+  pausedZero: { ...paused, retries: 0, expected: 1, stop: true },
+  pausedMismatch: { ...paused, wrongModel: true, expected: 1, stop: true },
+  pausedAddress: { ...paused, address: true, expected: 1, stop: true },
+  pausedAlias: { ...paused, alias: true, expected: 1, stop: true },
+  ordinary400: { omp: true, status: 400, error: 'unsupported argument', expected: 1, stop: true },
+  groupMissing,
+  groupBudget: { ...groupMissing, structuredCode: true, retries: 1, failures: 2, expected: 2, stop: true },
+  groupDisabled: { ...groupMissing, disabled: true, expected: 1, stop: true },
+  groupMismatch: { ...groupMissing, wrongModel: true, expected: 1, stop: true },
+  groupCancel: { ...groupMissing, cancel: true, expected: 1, stop: true },
+  badResponse: { ...badResponse, tools: true, expected: 3 },
+  badVisible: { ...badResponse, visible: true, expected: 1, stop: true },
   upstream,
   upstreamText: interrupted,
   upstreamTool: { ...interrupted, tools: true, partialTool: true, expected: 3 },
@@ -55,6 +79,13 @@ const cases = {
   h2Other: { ...http2, visible: true, address: true, expected: 1, stop: true },
   h2Budget: { ...http2, retries: 1, failures: 5, expected: 2, stop: true },
   early: { error: 'Upstream stream ended prematurely; safe to retry' },
+  premature502,
+  prematureText: { ...prematureText, tools: true, expected: 3 },
+  prematureTool: { ...prematureText, partialTool: true },
+  prematureBudget: { ...prematureText, failures: 2, retries: 1, expected: 2, stop: true },
+  prematureCancel: { ...prematureText, abortWait: true, expected: 1, stop: true },
+  prematureDisabled: { ...premature502, visible: true, disabled: true, expected: 1, stop: true },
+  prematureConflict: { ...premature502, visible: true, error: premature502.error + ' quota exceeded', expected: 1, stop: true },
   busy: { error: '账号并发窗口已满，请稍后重试或提高并发上限', failures: 4, expected: 5 },
   unavailable: { error: '无可用账号，请稍后重试' },
   responses: { error: '请求 OpenAI Responses API 失败' },
@@ -121,6 +152,7 @@ async function run(cli, name, c) {
   const dir = join(home, '.' + cli, 'agent');
   const omp = cli === 'omp';
   const messages = [], events = [], outcomes = [], errors = [];
+  const requestedModels = [];
   const gaps = [];
   let failedAt, abortTimer;
   let failures = 0, success = false, child, summaries = 0;
@@ -149,11 +181,30 @@ async function run(cli, name, c) {
         failedAt = undefined;
       }
       messages.push(body.messages);
+      requestedModels.push(body.model);
       if (c.override) assert.ok(body.tools.some(t => t.function?.description === 'Fixture write override'));
       if (c.freshWrite && messages.length === step + 2) assert.ok(!existsSync(output));
     }
     if (process.env.TRACE_FIXTURE) console.error('request', main, body.messages.length, body.tools?.map(t => [t.function.name, t.function.parameters.required]),
       body.messages.filter(m => m.role === 'tool').map(m => [JSON.stringify(m).includes(result), JSON.stringify(m).length]));
+    if (main && c.paused && messages.length > step && failures < (c.failures ?? 1)) {
+      failures++;
+      failedAt = performance.now();
+      const id = c.wrongModel ? 'other-model' : body.model;
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { type: 'upstream_error', param: 'upstream_400',
+        message: `invalid_request_error · ${id} 暂停供应，恢复时间另行通知，请先切换到 gpt-6-astra 继续使用（Codex 输入 /model）。 ${id} is paused until further notice; please switch to gpt-6-astra.` } }));
+    }
+    if (main && c.groupMissing && failures < (c.failures ?? 1)) {
+      failures++;
+      const id = c.wrongModel ? 'other-model' : body.model;
+      failedAt = performance.now();
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      const detail = `Model "${id}" is not supported by any configured account in this group`;
+      return res.end(JSON.stringify({ error: { type: 'upstream_error', param: 'upstream_404',
+        code: c.structuredCode ? 'model_not_found' : undefined,
+        message: c.structuredCode ? detail : `model_not_found · ${detail}` } }));
+    }
     if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
@@ -202,7 +253,7 @@ async function run(cli, name, c) {
     await once(server, 'listening');
     const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
     const provider = c.alias ? 'other' : 'codex';
-    const model = { id: 'test-llm', name: 'test-llm', contextWindow: 128000, maxTokens: 4096,
+    const model = { id: c.paused ? 'gpt-6.3-astra' : 'test-llm', name: 'test-llm', contextWindow: 128000, maxTokens: 4096,
       input: c.vision ? ['text', 'image'] : ['text'], reasoning: true,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     mkdirSync(join(dir, 'extensions'), { recursive: true });
@@ -232,8 +283,9 @@ async function run(cli, name, c) {
     mkdirSync(join(home, '.config'));
     if (!c.missing) writeFileSync(join(home, '.config/pi-turn-limit-recovery.json'), JSON.stringify({
       provider: 'codex', baseUrl: c.address ? baseUrl + '/other' : baseUrl }));
+    const catalog = c.paused ? [model, {...model, id: 'gpt-6-astra', name: 'Suggested fallback'}] : [model];
     writeFileSync(join(dir, omp ? 'models.yml' : 'models.json'), JSON.stringify({ providers: {
-      [provider]: { baseUrl, api: 'openai-completions', apiKey: 'synthetic-test', models: [model] } } }));
+      [provider]: { baseUrl, api: 'openai-completions', apiKey: 'synthetic-test', models: catalog } } }));
     const retry = { enabled: !c.disabled, maxRetries: c.retries ?? 8, baseDelayMs: c.cancel ? 1500 : 30 };
     if (!omp) retry.provider = { maxRetries: 0 };
     const compaction = { enabled: !c.noCompact, keepRecentTokens: 20000 };
@@ -285,7 +337,11 @@ async function run(cli, name, c) {
       }
       if (e.type === 'message_end' && e.message?.role === 'assistant') {
         outcomes.push(e.message.stopReason);
-        if (e.message.stopReason === 'error') errors.push(e.message.errorMessage ?? '');
+        if (e.message.stopReason === 'error') {
+          errors.push(e.message.errorMessage ?? '');
+          if (c.error === premature502.error) assert.equal(e.message.errorStatus, 502, name);
+          if (c.paused) assert.equal(e.message.errorStatus, 400, name);
+        }
         if (e.message.stopReason === 'stop' && JSON.stringify(e.message.content).includes(ok)) success = true;
       }
       if (c.abortWait && e.type === 'message_end' && e.message?.stopReason === 'error') {
@@ -309,6 +365,13 @@ async function run(cli, name, c) {
     }
     assert.equal(JSON.parse(readFileSync(configPath,'utf8')).compaction.keepRecentTokens, 20000, info);
     assert.equal(success, !c.stop, info);
+    if (c.paused) {
+      assert.ok(requestedModels.every(id => id === 'gpt-6.3-astra'), info + ' model changed');
+      assert.equal(count('retry_fallback_applied'), 0, info + ' unexpected fallback');
+      assert.match(errors[0], /400 invalid_request_error · .*paused until further notice.*upstream_400/, info);
+    }
+    if (c.groupMissing) assert.match(errors[0], c.structuredCode ? /404 Model .*upstream_404 code=model_not_found/ : /404 model_not_found .*upstream_404/, info);
+    if (c.error === badResponse.error) assert.equal(errors[0], c.error, info);
     if (c.resume || c.paced || name === 'upstream' || (omp && name === 'h2')) {
       assert.equal(gaps.length, messages.length - step - 1, info);
       for (const [i, ms] of gaps.entries()) {

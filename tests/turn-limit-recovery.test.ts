@@ -117,6 +117,54 @@ test('consecutive failures share a budget, even when the relay changes IDs or re
   assert.equal(w.decide('retry'),undefined);
 });
 
+test('OMP retries only empty relay errors for the current model with matching status and no conflicting evidence', () => {
+  const missing = `404 model_not_found · Model "${model.id}" is not supported by any configured account in this group (type=upstream_error param=upstream_404)`;
+  for (const msg of [
+    {...failure, errorMessage: missing, errorStatus: 404, errorId: 404},
+    {...failure, errorMessage: 'bad_response_status_code · openai_error', errorId: 0},
+  ]) {
+    assert.equal(classify(target, model, {...msg, content: []}, 'omp'), 'relay');
+    assert.equal(classify(target, model, msg), undefined);
+    for (const override of [{errorStatus: 401}, {errorId: 403}, {errorStatus: 429}, {rawStopReason: 'stop'},
+      {errorClassificationMessage: 'quota exceeded'}, {stopReason: 'aborted'}, {content: [{type: 'toolCall'}]},
+      {content: [{type: 'text', text: 'published'}]}, {errorMessage: missing.replace(model.id, 'other')},
+      {errorMessage: '404 model_not_found'}, {errorMessage: msg.errorMessage + ' invalid key'}]) {
+      assert.equal(classify(target, model, {...msg, ...override}, 'omp'), undefined);
+    }
+  }
+  const budget = new RecoveryWindow();
+  assert.equal(budget.decide('relay'), 'retry');
+  assert.equal(budget.decide('resume'), 'retry');
+  assert.equal(budget.decide('relay'), 'retry');
+  assert.equal(budget.decide('relay'), undefined);
+});
+
+test('OMP retries a complete mixed-relay pause notice only for the current model', () => {
+  const paused = `400 invalid_request_error · ${model.id} 暂停供应，恢复时间另行通知，请先切换到 fallback-model 继续使用（Codex 输入 /model）。 ${model.id} is paused until further notice; please switch to fallback-model. (type=upstream_error param=upstream_400)`;
+  const msg = { ...failure, content: [], errorMessage: paused, errorId: 400, errorStatus: 400 };
+  assert.equal(classify(target, model, msg, 'omp'), 'relay');
+  assert.equal(classify(target, model, msg, 'pi'), undefined);
+  for (const suffix of ['\nraw-http-request=C:\\synthetic\\request.json', '\r\nraw-http-request=/tmp/request.json']) {
+    assert.equal(classify(target, model, {...msg, errorMessage: paused + suffix}, 'omp'), 'relay');
+  }
+  for (const override of [{errorStatus: 401}, {errorStatus: undefined}, {errorId: 135168}, {errorId: 403},
+    {rawStopReason: 'stop'}, {errorClassificationMessage: 'invalid API key'}, {stopReason: 'aborted'},
+    {content: [{type: 'toolCall'}]}, {content: [{type: 'text', text: 'published'}]}, {content: [{type: 'image'}]},
+    {errorMessage: paused.replaceAll(model.id, 'other-model')},
+    {errorMessage: paused.replace(`${model.id} is paused`, 'other-model is paused')},
+    {errorMessage: paused.replace('switch to fallback-model.', 'switch to another-model.')},
+    {errorMessage: paused.replace('upstream_400', 'upstream_403')},
+    {errorMessage: '400 invalid_request_error · unsupported argument'},
+    {errorMessage: '400 ' + model.id + ' is paused until further notice'},
+    {errorMessage: paused + ' quota exceeded'},
+    {errorMessage: paused + '\nraw-http-request=/tmp/request.json\nadditional error'},
+  ]) assert.equal(classify(target, model, {...msg, ...override}, 'omp'), undefined);
+  for (const override of [{provider: 'other'}, {baseUrl: target.baseUrl + '/other'},
+    {api: 'openai-responses'}, {id: 'fallback-model'}]) {
+    assert.equal(classify(target, {...model, ...override}, msg, 'omp'), undefined);
+  }
+});
+
 function piFixture() {
   const handlers = new Map<string, (event: any, context: any) => any>();
   const branch: unknown[] = [];

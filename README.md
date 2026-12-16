@@ -4,6 +4,8 @@
 
 本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。仓库包含 `package.json`，其中同时声明了 Pi 的 `pi.extensions` 和 OMP 的 `omp.extensions`。两端可以分别使用各自的原生 Git 插件管理命令。没有有效白名单时插件不会启用。
 
+**1.2.1 在 OMP 中自动重试特定的混合供应商暂停提示。** 保留原模型不变，按 3、5、8 秒间隔最多重试 3 次，让中转重新路由。仅匹配当前模型的完整中英错误和 HTTP 400；普通 400、鉴权错误及其他状态不会触发。
+
 **1.2.0 新增 OMP 上游断流的分次自动续跑。** 支持 `Upstream request failed` 和完整 HTTP/2 断流提示。每次只发起一个请求，失败后按 3、5、8、10、10、10 秒间隔重试或续跑，保留已输出的正文和工具结果，等待期间可以取消。新增恢复最多连续介入 6 次，并遵守更低的宿主重试上限；已有白名单无需修改。Pi 1.1.0 引入的文件工具中断恢复继续保留。
 
 ## 原生插件安装、更新和卸载
@@ -89,10 +91,13 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 | 指定的账号并发已满、无可用账号等提示 | 连续失败的前 6 次可提示重试。已由 CLI 识别的普通 HTTP 503 仍按原生规则处理。 |
 | `请求 OpenAI Responses API 失败` 或特定的上游中断长提示 | 仅在连续失败的第 1 次且本地没有输出或工具调用时提示重试。这里指中转返回的错误文字，实际传输仍须是 `openai-completions`。 |
 | 缺少 `finish_reason`、部分 52x 或 530 网关报错 | 按宿主补充已知格式。Pi 已能重试的完整 HTTP/2 断流和 524 提示由 Pi 处理。 |
+| OMP 收到完整的 `404 model_not_found`，提示当前账号组没有支持所选模型的账号，或收到无状态码的 `bad_response_status_code · openai_error` | 本次回复没有正文或工具调用时，按 3、5、8 秒间隔最多重试 3 次。保留原模型和错误信息。普通 404 和其他模型的错误不触发。 |
+| OMP 收到 HTTP 400 和当前模型“暂停供应 / is paused until further notice”的完整中英提示，包含 `upstream_400` | 适用于白名单内的混合供应商中转。本次回复无正文或工具调用时，保留原模型，按 3、5、8 秒间隔最多重试 3 次，让中转重新路由。不切换提示中的替代模型；普通 400、其他模型的提示和冲突状态不会触发。 |
 | OMP 收到 `Upstream HTTP/2 stream failed`，可带 `upstream_http2_stream_error · ` 前缀 | 自动重试或保留已输出的正文续跑，连续最多 6 次。只有错误码时跳过。 |
 | OMP 收到 `Upstream request failed`，可带 `upstream_error · ` 前缀 | 已输出正文时保留正文，连续最多续跑 6 次。空回复和仅有思考的回复沿用 OMP 的重试次数。 |
+| OMP 收到 `Upstream stream ended prematurely; safe to retry (status 502)`，且宿主确认是临时 502 | 已有正文时保留正文并续跑，连续最多 6 次。空回复由 OMP 重试。普通 502 不触发这条规则。 |
 
-这两种 OMP 上游中断共用等待时间和连续失败计数。首次自动续跑前等待 3 秒，之后依次等待 5 秒、8 秒，再往后每次等待 10 秒。OMP 已等待的时间计入间隔。若有工具调用，OMP 要求每个调用都有配对结果。等待期间可按 Esc 取消，成功完成一个回合后重置间隔。
+上述 OMP 中转错误和上游中断共用等待时间和连续失败计数。首次自动续跑前等待 3 秒，之后依次等待 5 秒、8 秒，再往后每次等待 10 秒。OMP 已等待的时间计入间隔。若有工具调用，OMP 要求每个调用都有配对结果。等待期间可按 Esc 取消，成功完成一个回合后重置间隔。
 
 两端沿用各自的重试开关、次数、退避和取消机制。关闭 `retry.enabled` 或把 `retry.maxRetries` 设为 0 会停止插件的重试提示。等待时可用当前 CLI 的取消操作，RPC 测试使用 `abort_retry`。压缩由 `compaction.enabled` 控制，OMP 还要求 `compaction.autoContinue` 开启。
 
@@ -134,6 +139,8 @@ tsc --noEmit --target ES2023 --module NodeNext --moduleResolution NodeNext --str
 单元测试覆盖错误分类、白名单、恢复预算和 Pi 文件工具安全边界。OMP 的虚拟模块由实际 CLI 运行测试验证。快速复测可运行 `node tests/recovery-cli.mjs omp site tools vision visionShort shortRepeat cancel conflict ompWrite`。
 
 断流复测可运行 `node tests/recovery-cli.mjs omp upstreamText upstreamTool upstreamWaitCancel h2Tool h2Mixed h2WaitCancel`。完整六次续跑和停止边界使用 `upstreamSix`、`upstreamStop`、`h2Six`、`h2Stop`，每项包含约 46 秒的真实退避等待。测试检查请求间隔、原任务与已有正文不重复、工具调用和结果配对，以及等待期间取消后不再发送请求。所有场景都只访问本机模拟服务，不验证真实中转的稳定性。
+
+运行 `node tests/recovery-cli.mjs omp paused pausedTools pausedRepeated pausedStop pausedBudget pausedCancel pausedDisabled pausedZero pausedMismatch pausedAddress pausedAlias ordinary400` 可复测暂停供应的同模型重试。模拟目录同时提供原模型和建议的替代模型，测试检查每个请求仍使用原模型、已有工具结果不重复、等待间隔和重试上限，以及取消后不再发送请求。
 
 运行 `node tests/recovery-cli.mjs pi writeRecovery writeRepeated writeCancelled writeOverride writeReusedId writeBatch` 可复测文件调用中断。`writeRecovery` 先读取临时文件，再模拟输出进度文字后写入中断。测试检查重试请求与上一次请求的消息一致，已完成的读取只执行一次，截断参数没有执行，最终文件来自一次全新的完整写入。
 
