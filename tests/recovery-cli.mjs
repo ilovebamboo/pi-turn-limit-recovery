@@ -21,9 +21,39 @@ const site = () => `站点出错了，请稍后重试；多次出现请联系管
 const limit = 'session_turn_limit_exceeded · 当前会话模型已回复 105 轮，达到上限。请输入 /compact 压缩上下文后继续。';
 const limit100 = 'session_turn_limit_exceeded · invalid_request_error · 当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new conversation.';
 const uncertain = 'Generation did not complete: the upstream response was interrupted. This site started transmitting a response, but it may contain only status information. No automatic retry was made after that to avoid duplicate output or tool execution. Check existing content and tool execution status before retrying. (request id: synthetic-request-000000000000000000000)';
+const upstream = { omp: true, error: 'Upstream request failed' };
+const interrupted = { ...upstream, visible: true, resume: true };
+const http2 = { omp: true, paced: true, error: 'Upstream HTTP/2 stream failed' };
+const http2Text = { ...http2, error: 'upstream_http2_stream_error · Upstream HTTP/2 stream failed', visible: true, resume: true };
 const cases = {
   site: {},
-  h2: { error: 'Upstream HTTP/2 stream failed' },
+  upstream,
+  upstreamText: interrupted,
+  upstreamTool: { ...interrupted, tools: true, partialTool: true, expected: 3 },
+  upstreamToolOnly: { ...upstream, partialTool: true, resume: true },
+  upstreamWrite: { ...interrupted, error: 'upstream_error · Upstream request failed', partialWrite: true },
+  upstreamSix: { ...interrupted, failures: 6, expected: 7 },
+  upstreamStop: { ...interrupted, failures: 10, expected: 7, stop: true },
+  upstreamBudget: { ...interrupted, failures: 5, retries: 2, expected: 3, stop: true },
+  upstreamWaitCancel: { ...interrupted, abortWait: true, expected: 1, stop: true },
+  upstreamDisabled: { ...upstream, visible: true, disabled: true, expected: 1, stop: true },
+  upstreamZero: { ...upstream, visible: true, retries: 0, expected: 1, stop: true },
+  upstreamOther: { ...upstream, visible: true, address: true, expected: 1, stop: true },
+  upstreamAuth: { ...upstream, status: 401, expected: 1, stop: true },
+  upstreamConflict: { ...upstream, visible: true, error: 'Upstream request failed: quota exceeded', expected: 1, stop: true },
+  upstreamCancel: { ...interrupted, partialTool: true, cancel: true, expected: 1, stop: true },
+  h2: { error: http2.error },
+  h2Six: { ...http2Text, failures: 6, expected: 7 },
+  h2Stop: { ...http2, failures: 10, expected: 7, stop: true },
+  h2Tool: { ...http2Text, tools: true, partialTool: true, expected: 3 },
+  h2ToolOnly: { ...http2, partialTool: true, resume: true },
+  h2Write: { ...http2Text, partialWrite: true },
+  h2Mixed: { ...http2Text, alternateUpstream: true, failures: 2, expected: 3 },
+  h2WaitCancel: { ...http2Text, abortWait: true, expected: 1, stop: true },
+  h2Cancel: { ...http2Text, partialTool: true, cancel: true, expected: 1, stop: true },
+  h2Disabled: { ...http2, visible: true, disabled: true, expected: 1, stop: true },
+  h2Other: { ...http2, visible: true, address: true, expected: 1, stop: true },
+  h2Budget: { ...http2, retries: 1, failures: 5, expected: 2, stop: true },
   early: { error: 'Upstream stream ended prematurely; safe to retry' },
   busy: { error: '账号并发窗口已满，请稍后重试或提高并发上限', failures: 4, expected: 5 },
   unavailable: { error: '无可用账号，请稍后重试' },
@@ -91,6 +121,8 @@ async function run(cli, name, c) {
   const dir = join(home, '.' + cli, 'agent');
   const omp = cli === 'omp';
   const messages = [], events = [], outcomes = [], errors = [];
+  const gaps = [];
+  let failedAt, abortTimer;
   let failures = 0, success = false, child, summaries = 0;
   const step = c.tools ? 1 : 0;
   const output = join(home, 'generated.js');
@@ -112,6 +144,10 @@ async function run(cli, name, c) {
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'SUMMARY_FAILURE' } }));
     }
     if (main) {
+      if (failedAt !== undefined) {
+        gaps.push(performance.now() - failedAt);
+        failedAt = undefined;
+      }
       messages.push(body.messages);
       if (c.override) assert.ok(body.tools.some(t => t.function?.description === 'Fixture write override'));
       if (c.freshWrite && messages.length === step + 2) assert.ok(!existsSync(output));
@@ -121,7 +157,7 @@ async function run(cli, name, c) {
     if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
-        message: c.vision ? limit100 : c.limit ? limit : site() } }));
+        message: c.vision ? limit100 : c.limit ? limit : c.error ?? site() } }));
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const send = data => res.write(`data: ${JSON.stringify(data)}\n\n`);
@@ -145,8 +181,10 @@ async function run(cli, name, c) {
         if (c.batch) chunk({ tool_calls: [{ index: 1, id: 'second_call', type: 'function',
           function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
       }
-      const msg = c.mixed && failures % 2 ? '无可用账号，请稍后重试' : c.error ?? site();
+      const msg = c.alternateUpstream && failures % 2 === 0 ? upstream.error :
+        c.mixed && failures % 2 ? '无可用账号，请稍后重试' : c.error ?? site();
       emitted.push(msg);
+      failedAt = performance.now();
       send({ error: { message: msg } });
       return res.end();
     } else if (main && c.freshWrite && messages.length === step + 2) {
@@ -217,7 +255,12 @@ async function run(cli, name, c) {
     else args.push('--no-session');
     const env = { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: '1', TMPDIR: home,
       HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: 'localhost,127.0.0.1', NO_COLOR: '1' };
-    child = spawn(cli, args, { cwd: home, env, timeout: 24000, stdio: ['pipe', 'pipe', 'pipe'] });
+    if (process.platform === 'win32') Object.assign(env, {
+      USERPROFILE: home, LOCALAPPDATA: join(home, 'local'), APPDATA: join(home, 'roaming'), TEMP: home, TMP: home,
+      SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC,
+      PATHEXT: process.env.PATHEXT, PI_NATIVES_DIR: join(process.env.USERPROFILE, '.omp', 'natives'), OMP_DAEMON_IDLE_GRACE_MS: '1',
+    });
+    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
     const send = data => child.stdin.write(JSON.stringify(data) + '\n');
     let diagnostics = '';
     child.stderr.on('data', data => { diagnostics += data; });
@@ -245,6 +288,9 @@ async function run(cli, name, c) {
         if (e.message.stopReason === 'error') errors.push(e.message.errorMessage ?? '');
         if (e.message.stopReason === 'stop' && JSON.stringify(e.message.content).includes(ok)) success = true;
       }
+      if (c.abortWait && e.type === 'message_end' && e.message?.stopReason === 'error') {
+        abortTimer = setTimeout(() => send({ type: 'abort' }), 500);
+      }
       if (e.type === 'auto_retry_start' && c.cancel) send({ type: 'abort_retry' });
       if (e.type === 'response' && !e.success) break;
       if (e.type === (omp ? 'session_settled' : 'agent_settled') ||
@@ -263,6 +309,24 @@ async function run(cli, name, c) {
     }
     assert.equal(JSON.parse(readFileSync(configPath,'utf8')).compaction.keepRecentTokens, 20000, info);
     assert.equal(success, !c.stop, info);
+    if (c.resume || c.paced || name === 'upstream' || (omp && name === 'h2')) {
+      assert.equal(gaps.length, messages.length - step - 1, info);
+      for (const [i, ms] of gaps.entries()) {
+        assert.ok(ms >= [3000,5000,8000,10000,10000,10000][i] - 40, `${info} early retry ${i + 1}: ${ms}`);
+      }
+      if (gaps.length) console.log(name, 'retry intervals (ms)', gaps.map(Math.round));
+    }
+    if (c.resume) {
+      assert.ok(errors[0]?.includes(c.error), info + ' original error lost');
+      for (const [i, request] of messages.slice(step + 1).entries()) {
+        assert.equal(JSON.stringify(request).split('PARTIAL_OUTPUT').length - 1, c.visible ? i + 1 : 0, info + ' missing or duplicated output');
+        if (c.partialTool || c.partialWrite) {
+          const id = c.partialTool ? 'partial_1' : 'draft_1';
+          assert.equal(request.flatMap(m => m.tool_calls ?? []).filter(t => t.id === id).length, 1, info);
+          assert.equal(request.filter(m => m.role === 'tool' && m.tool_call_id === id).length, 1, info);
+        }
+      }
+    }
     const executions = step + skippedTools + (c.freshWrite ? 1 : 0);
     assert.equal(starts.length, executions, info);
     assert.equal(ends.length, executions, info);
@@ -272,7 +336,7 @@ async function run(cli, name, c) {
       assert.equal(failedWrites.length, emitted.length, info + ' missing draft');
       if (c.batch) assert.equal(failedWrites[0].content.filter(b => b.type === 'toolCall').length, 2, info);
       if (c.reused) assert.ok(failedWrites[0].content.some(b => b.type === 'toolCall' && b.id === 'read_01'), info);
-      assert.equal(count('auto_retry_start'), retryWrite ? 1 : 0, info);
+      assert.equal(count('auto_retry_start'), retryWrite || c.resume ? 1 : 0, info);
       assert.equal(existsSync(output), !!c.freshWrite, info + ' unexpected file state');
       if (c.freshWrite) assert.equal(readFileSync(output, 'utf8'), complete, info);
       if (!omp) {
@@ -309,18 +373,21 @@ async function run(cli, name, c) {
       if (!skip && !c.summaryError) assert.ok(messages.at(-1).length < messages[step].length, info + ' not reduced');
     } else {
       assert.equal(count('auto_compaction_start') + count('compaction_start'), 0, info);
-      for (const current of messages.slice(step + 1, c.freshWrite ? -1 : undefined)) {
-        assert.ok(JSON.stringify(messages[step]) === JSON.stringify(current), info + ' changed messages');
+      if (!c.resume) {
+        for (const current of messages.slice(step + 1, c.freshWrite ? -1 : undefined)) {
+          assert.ok(JSON.stringify(messages[step]) === JSON.stringify(current), info + ' changed messages');
+        }
       }
       if (c.cancel) assert.equal(count('auto_retry_start'), 1, info);
       if (name === 'site') assert.ok(errors[0]?.includes(emitted[0]), info + ' request ID lost');
-      if (c.disabled || c.retries === 0 || c.partialTool || (c.visible && !retryWrite) || c.conflict) {
+      if (c.disabled || c.retries === 0 || (!c.resume && (c.partialTool || (c.visible && !retryWrite))) || c.conflict) {
         assert.equal(count('auto_retry_start'), 0, info);
         assert.ok(!errors.some(t => t.startsWith('Service temporarily unavailable:')), info);
       }
     }
     console.log('PASS', info);
   } finally {
+    clearTimeout(abortTimer);
     if (child && child.exitCode === null && !child.signalCode) {
       const exit = once(child, 'close');
       child.stdin.end();
@@ -329,7 +396,7 @@ async function run(cli, name, c) {
       clearTimeout(timer);
     }
     server.close();
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(home, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 20 : 5, retryDelay: 100 });
   }
 }
 

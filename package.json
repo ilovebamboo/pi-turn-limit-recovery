@@ -1,6 +1,6 @@
 {
   "name": "pi-turn-limit-recovery",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Recover from explicit conversation turn limits and transient relay failures in Pi and OMP.",
   "type": "module",
   "repository": {

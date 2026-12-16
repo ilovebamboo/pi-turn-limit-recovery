@@ -66,8 +66,7 @@ test('classification alone cannot replay visible output, tool calls, images, unk
 
 test('only fills known gaps, leaving native classifications and unrelated faults alone', () => {
   const check = (errorMessage: string, host: 'pi'|'omp'='pi') => classify(target,model,{...failure,errorMessage},host);
-  for (const text of ['Upstream HTTP/2 stream failed','upstream_http2_stream_error · Upstream HTTP/2 stream failed',
-    'Stream ended without finish_reason','HTTP 524']) {
+  for (const text of ['Stream ended without finish_reason','HTTP 524']) {
     assert.equal(check(text),undefined);
     assert.equal(check(text,'omp'),'retry');
   }
@@ -84,6 +83,19 @@ test('only fills known gaps, leaving native classifications and unrelated faults
     'Generation did not complete: retry', '卡住了，请重试', 'invalid_request_error', 'cancelled']) {
     assert.equal(check(t),undefined);
     assert.equal(check(t,'omp'),undefined);
+  }
+});
+
+test('only unambiguous OMP HTTP/2 interruptions can request paced recovery', () => {
+  for (const errorMessage of ['Upstream HTTP/2 stream failed', 'upstream_http2_stream_error · Upstream HTTP/2 stream failed']) {
+    const msg = { ...failure, errorMessage, errorId: 0 };
+    assert.equal(classify(target, model, msg, 'omp'), 'resume');
+    assert.equal(classify(target, model, msg, 'pi'), undefined);
+    for (const override of [{errorStatus: 401}, {errorStatus: 429}, {errorId: 403}, {errorId: 135168 | 1024},
+      {rawStopReason: 'stop'}, {errorClassificationMessage: 'quota exceeded'}, {errorMessage: errorMessage + ': invalid key'},
+      {stopReason: 'aborted'}, {content: [{type: 'image'}]}, {content: [{type: 'toolCall'}]}]) {
+      assert.equal(classify(target, model, {...msg, ...override}, 'omp'), undefined);
+    }
   }
 });
 

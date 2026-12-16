@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import type { ExtensionAPI, ExtensionContext, MessageEndEvent, MessageUpdateEvent } from '@earendil-works/pi-coding-agent';
 
 type Target = { provider: string; baseUrl: string };
@@ -9,6 +10,8 @@ type Model = Target & { id: string; api: string };
 type Failure = {
   role: string; stopReason: string; provider: string; model: string; api: string;
   errorMessage?: string; errorStatus?: number; errorId?: number; errorClassificationMessage?: string;
+  rawStopReason?: string;
+  timestamp?: number;
   content: { type: string; text?: string }[];
 };
 
@@ -46,7 +49,10 @@ const BUSY = /^(?:账号并发窗口已满，请稍后重试或提高并发上�
 const H2 = /^(?:upstream_http2_stream_error · )?Upstream HTTP\/2 stream failed$/i;
 const INTERRUPTED = /^Generation did not complete: the upstream response was interrupted\. This site started transmitting a response, but it may contain only status information\. No automatic retry was made after that to avoid duplicate output or tool execution\. Check existing content and tool execution status before retrying\. \(request id: [a-z0-9_-]{16,80}\)$/i;
 const GATEWAY = /^(?:HTTP )?(52[01245]|530)(?:[ :]+Upstream returned status \1(?: \(type=upstream_error param=upstream_\1\))?|: \{"code":"upstream_\1","message":"Upstream returned status \1","type":"upstream_error"\})?$/i;
-const MAX_HINTS = { probe: 1, retry: 3, capacity: 6 } as const;
+const RESUME_DELAYS = [3000, 5000, 8000, 10000, 10000, 10000];
+const RESUME_PROMPT = 'Continue from the interrupted response. Keep completed work and do not repeat text or actions already delivered.';
+const MAX_HINTS = { probe: 1, retry: 3, capacity: 6, resume: RESUME_DELAYS.length } as const;
+type RecoveryHint = keyof typeof MAX_HINTS | 'compact' | undefined;
 type Host = 'pi' | 'omp';
 
 export function classify(target: Target, model: Model | undefined, message: Failure, host: Host = 'pi') {
@@ -55,13 +61,34 @@ export function classify(target: Target, model: Model | undefined, message: Fail
   return classifyError(target, model, message, host);
 }
 
-function classifyError(target: Target, model: Model | undefined, message: Failure, host: Host) {
+// OMP 19.6.1 encodes Class | Transient separately from HTTP status codes.
+const OMP_TRANSIENT = 0x1000 | 0x20000;
+const UPSTREAM_FAILED = /^(?:upstream_error · )?Upstream request failed$/;
+
+function classifyError(target: Target, model: Model | undefined, message: Failure, host: Host, committed = false): RecoveryHint {
   if (!matchesTarget(target, model) || message.provider !== model.provider || message.model !== model.id ||
       message.api !== model.api || message.role !== 'assistant' || message.stopReason !== 'error') return;
   const text = message.errorMessage?.trim();
   if (!text || /context_length_exceeded|rate.limit|insufficient_quota|quota exceeded|invalid.api.key|permission denied|余额不足|额度不足|\b(?:401|402|403|429)\b|retry (?:budget exhausted|cancelled|failed)/i.test(text)) return;
   const status = message.errorStatus;
   if (message.errorClassificationMessage && message.errorClassificationMessage !== text) return;
+  const http2 = host === 'omp' && H2.test(text);
+  if (committed || http2) {
+    if (host !== 'omp' || status !== undefined || message.rawStopReason != null ||
+        (message.errorId !== undefined && message.errorId !== 0 && message.errorId !== OMP_TRANSIENT) ||
+        (!http2 && !UPSTREAM_FAILED.test(text)) || !Array.isArray(message.content)) return;
+    // classify() already checked uncommitted content. OMP needs a retry hint
+    // for HTTP/2 even when the stream failed before the first visible token.
+    if (!committed) return 'resume';
+    let visible = false;
+    let tool = false;
+    for (const block of message.content) {
+      if (block?.type === 'text' && typeof block.text === 'string') visible ||= !!block.text.trim();
+      else if (block?.type === 'toolCall') tool = true;
+      else if (block?.type !== 'thinking') return;
+    }
+    return visible || (http2 && tool) ? 'resume' : undefined;
+  }
   if ((status === undefined || status === 400) && (!message.errorId || message.errorId === 400) &&
       !/^(?:HTTP\s+)?(?!400\b)[45]\d\d\b/i.test(text) && hasTurnLimitGuidance(text)) return 'compact';
 
@@ -76,7 +103,7 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
   if (status !== undefined || message.errorId) return;
   if (BUSY.test(text)) return 'capacity';
   if (SITE_ERROR.test(text) || text === 'Upstream stream ended prematurely; safe to retry') return 'retry';
-  if (host === 'omp' && (H2.test(text) || text === 'Stream ended without finish_reason')) return 'retry';
+  if (host === 'omp' && text === 'Stream ended without finish_reason') return 'retry';
   if (text === '请求 OpenAI Responses API 失败' || INTERRUPTED.test(text)) return 'probe';
 }
 
@@ -89,14 +116,14 @@ export class RecoveryWindow {
 
   progress() { this.consecutive = 0; }
 
-  decide(action: ReturnType<typeof classify>) {
+  decide(action: RecoveryHint, limit = Infinity) {
     this.consecutive++;
     if (action === 'compact') {
       if (this.compacted) return;
       this.compacted = true;
       return 'compact';
     }
-    if (!action || this.consecutive > MAX_HINTS[action] || this.hints >= 12) return;
+    if (!action || this.consecutive > Math.min(MAX_HINTS[action], limit) || this.hints >= 12) return;
     this.hints++;
     return 'retry';
   }
@@ -205,7 +232,7 @@ export function installPi(pi: ExtensionAPI, target: Target) {
     if (message.role !== 'assistant' || !matchesTarget(target, ctx.model)) return;
     if (message.stopReason !== 'error') { budget.progress(); return; }
     if (turn.blocked || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
-    let hint: ReturnType<typeof classify>;
+    let hint: RecoveryHint;
     if (turn.committed) {
       if (!SITE_ERROR.test(message.errorMessage?.trim() ?? '') ||
           classifyError(target, ctx.model, message, 'pi') !== 'retry' || !turn.canRegenerate(pi, ctx, message)) return;
@@ -286,6 +313,7 @@ interface OmpStream extends AsyncIterable<StreamEvent> {
 }
 type Stream = (model: Model, context: { tools?: unknown[]; messages: unknown[] }, options: {
   sessionId?: string; signal?: AbortSignal; prewarm?: boolean;
+  onPayload?: (payload: unknown, model?: Model, signal?: AbortSignal) => unknown;
 }) => OmpStream;
 interface OmpContext {
   agent: { kind: string };
@@ -308,8 +336,12 @@ type OmpSettings = { getProvenance(handle: unknown): string };
 interface OmpAPI {
   pi: { settings: OmpSettings | { settings: OmpSettings } };
   on(event: 'before_agent_start' | 'session_switch' | 'session_shutdown' | 'agent_end', handler: () => void): void;
+  on(event: 'before_agent_start', handler: (event: { prompt: string }) => void): void;
   on(event: 'auto_compaction_start', handler: (event: { action: string }) => void): void;
   on(event: 'session_start', handler: (event: unknown, ctx: OmpContext) => void): void;
+  on(event: 'session_stop', handler: (event: {
+    session_id: string; signal: AbortSignal; last_assistant_message?: Failure;
+  }, ctx: OmpContext) => { continue: true; additionalContext: string } | undefined): void;
   registerProvider(provider: string, config: { stream: Stream }): void;
 }
 
@@ -369,7 +401,7 @@ async function shortHistorySupport(omp: OmpAPI) {
   };
 }
 
-async function forward(source: OmpStream, output: OmpStream, transform: (error: Failure) => Failure,
+async function forward(source: OmpStream, output: OmpStream, transform: (error: Failure, committed: boolean) => Failure,
     onProgress: () => void) {
   let committed = false;
   try {
@@ -377,8 +409,8 @@ async function forward(source: OmpStream, output: OmpStream, transform: (error: 
     for await (const event of source) {
       committed ||= hasOutput(event);
       if (event.type === 'done') onProgress();
-      if (event.type === 'error' && event.reason === 'error' && event.error && !committed) {
-        output.push({ ...event, error: transform(event.error) });
+      if (event.type === 'error' && event.reason === 'error' && event.error) {
+        output.push({ ...event, error: transform(event.error, committed) });
       } else {
         output.push(event);
       }
@@ -404,10 +436,29 @@ async function installOmp(omp: OmpAPI, target: Target) {
   const setting = (key: string) => lookup(key)?.get(omp.pi.settings);
   const prepareShort = await shortHistorySupport(omp).catch(() => undefined);
   let budget = new RecoveryWindow();
-  const reset = () => { budget = new RecoveryWindow(); };
-  omp.on('before_agent_start', reset);
+  let streak = 0;
+  let pending: { session: string; model: string; after: number; textTurn?: Failure; continuing?: boolean } | undefined;
+  const reset = () => { budget = new RecoveryWindow(); streak = 0; pending = undefined; };
+  // A session_stop continuation enters OMP's normal prompt preparation path.
+  omp.on('before_agent_start', ({ prompt }: { prompt: string }) => {
+    if (!pending?.continuing || prompt !== RESUME_PROMPT) reset();
+  });
   omp.on('session_switch', reset);
   omp.on('session_shutdown', reset);
+  // OMP's native text-stall path stops at three. A stop hook continues from
+  // the retained text only after OMP has declined all of its own recoveries.
+  omp.on('session_stop', (event, ctx) => {
+    const last = event.last_assistant_message;
+    const turn = pending?.textTurn;
+    if (!turn || !last || !pending || pending.session !== event.session_id || event.signal.aborted ||
+        last.timestamp !== turn.timestamp || last.errorMessage !== turn.errorMessage ||
+        ctx.hasPendingMessages() || !setting('retry.enabled') || !setting('retry.maxRetries') ||
+        classifyError(target, ctx.models.current(), last, 'omp', true) !== 'resume' ||
+        last.content.some(block => block.type === 'toolCall')) return;
+    pending.textTurn = undefined;
+    pending.continuing = true;
+    return { continue: true, additionalContext: RESUME_PROMPT };
+  });
   omp.on('session_start', (_, ctx) => {
     if (ctx.agent.kind !== 'main') return;
     const models = ctx.modelRegistry.getProviderModels(target.provider);
@@ -427,26 +478,69 @@ async function installOmp(omp: OmpAPI, target: Target) {
         if (model.api === 'openai-responses') return adapters.streamOpenAIResponses(model, context, options);
         if (model.api === 'anthropic-messages') return adapters.streamAnthropic(model, context, options);
         if (model.api !== 'openai-completions') throw new Error('Provider API changed. Restart OMP to reload adapters.');
-        const source: OmpStream = builtin(model, context, options);
         // Exclude auxiliary probes, summaries and background calls.
+        const session = options.sessionId;
         if (!matchesTarget(target, model) || options.prewarm || !Array.isArray(context.tools) ||
-            !options.sessionId || options.sessionId !== ctx.sessionManager.getSessionId()) return source;
-        const output: OmpStream = new AssistantMessageEventStream();
+            !session || session !== ctx.sessionManager.getSessionId()) return builtin(model, context, options);
         const window = budget;
-        void forward(source, output, error => {
+        const retry = pending;
+        pending = undefined;
+        let request = options;
+        if (retry && retry.session === session && retry.model === model.id && retry.after > performance.now()) {
+          // Native tool retries already include backoff. Wait only the remainder,
+          // before the adapter starts its HTTP timeout, and keep its payload hook.
+          request = { ...options, async onPayload(...args) {
+            const remaining = retry.after - performance.now();
+            if (remaining > 0) {
+              ctx.ui.notify(`上游请求中断，等待 ${Math.ceil(remaining / 1000)} 秒后自动续跑。按 Esc 取消。`, 'warning');
+              await wait(remaining, undefined, { signal: options.signal });
+            }
+            options.signal?.throwIfAborted();
+            if (window !== budget || ctx.sessionManager.getSessionId() !== session || ctx.hasPendingMessages()) {
+              throw new DOMException('Continuation superseded', 'AbortError');
+            }
+            return options.onPayload?.(...args);
+          } };
+        }
+        const source: OmpStream = builtin(model, context, request);
+        const output: OmpStream = new AssistantMessageEventStream();
+        void forward(source, output, (error, committed) => {
           if (window !== budget || options.signal?.aborted || ctx.hasPendingMessages() ||
               options.sessionId !== ctx.sessionManager.getSessionId()) return error;
           const current = ctx.models.current();
           if (!matchesTarget(target, current) || current.id !== model.id) return error;
-          const action = window.decide(classify(target, current, error, 'omp'));
+          const hint = committed ? classifyError(target, current, error, 'omp', true) : classify(target, current, error, 'omp');
+          // OMP can retry empty, thinking-only and proven unexecuted tool turns.
+          // Pace those requests without scheduling another retry or changing the host's budget.
+          const nativeRetry = !hint && error.errorStatus === undefined && error.errorId === OMP_TRANSIENT &&
+            UPSTREAM_FAILED.test(error.errorMessage?.trim() ?? '');
+          if (committed && !hint && !nativeRetry) return error;
+          const limit = Number(setting('retry.maxRetries'));
+          if (hint !== 'compact' && (!setting('retry.enabled') || !limit)) return error;
+          const action = window.decide(hint, hint === 'resume' ? limit : Infinity);
+          if (nativeRetry || (action && hint === 'resume')) {
+            const delay = RESUME_DELAYS[Math.min(streak++, RESUME_DELAYS.length - 1)];
+            pending = { session, model: model.id, after: performance.now() + delay };
+            if (nativeRetry) return error;
+            if (!committed) return normalized(error, 'retry');
+            if (!error.content.some(block => block.type === 'toolCall')) {
+              pending.textTurn = error;
+              return error;
+            }
+            // Only OMP can confirm that all emitted calls have paired results.
+            // Its preserved-turn path requires a transient error and a premature close.
+            return { ...error, errorMessage: `Service temporarily unavailable: ${error.errorMessage} (stream closed before a finish_reason was received)` };
+          }
           if (!action) return error;
-          if (action === 'retry' && (!setting('retry.enabled') || setting('retry.maxRetries') === 0)) return error;
           if (action === 'compact') {
             if (!setting('compaction.enabled') || !setting('compaction.autoContinue')) return error;
             try { prepareShort?.(ctx, current, context.messages); } catch { /* Leave the native policy intact. */ }
           }
           return normalized(error, action);
-        }, () => window.progress());
+        }, () => {
+          window.progress();
+          if (window === budget) streak = 0;
+        });
         return output;
       },
     });
