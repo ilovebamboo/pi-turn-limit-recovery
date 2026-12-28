@@ -339,7 +339,7 @@ interface OmpContext {
   models: { current(): Model | undefined };
   modelRegistry: {
     getProviderModels(provider: string): Model[];
-    subscribeMirror(listener: () => void): {
+    subscribeMirror(listener: (batch: { changes: { kind: string }[] }) => void): {
       snapshot: { changes: { kind: string; name: string }[] };
       unsubscribe(): void;
     };
@@ -463,7 +463,12 @@ async function installOmp(omp: OmpAPI, target: Target) {
     if (!pending?.continuing || prompt !== RESUME_PROMPT) reset();
   });
   omp.on('session_switch', reset);
-  omp.on('session_shutdown', reset);
+  let unsubscribe: (() => void) | undefined;
+  omp.on('session_shutdown', () => {
+    unsubscribe?.();
+    unsubscribe = undefined;
+    reset();
+  });
   // OMP's native text-stall path stops at three. A stop hook continues from
   // the retained text only after OMP has declined all of its own recoveries.
   omp.on('session_stop', (event, ctx) => {
@@ -479,9 +484,12 @@ async function installOmp(omp: OmpAPI, target: Target) {
     return { continue: true, additionalContext: RESUME_PROMPT };
   });
   omp.on('session_start', (_, ctx) => {
-    if (ctx.agent.kind !== 'main') return;
-    const models = ctx.modelRegistry.getProviderModels(target.provider);
-    if (!models.length || !models.every(m => matchesTarget(target, m))) return;
+    if (ctx.agent.kind !== 'main' || unsubscribe) return;
+    const eligible = () => {
+      const models = ctx.modelRegistry.getProviderModels(target.provider);
+      return models.length > 0 && models.every(m => matchesTarget(target, m));
+    };
+    if (!eligible()) return;
     if (typeof builtin !== 'function' || typeof AssistantMessageEventStream !== 'function' ||
         typeof AssistantMessageEventStream.prototype.forwardLocalWorkFrom !== 'function') {
       ctx.ui.notify('当前 OMP 缺少兼容的流式接口，未启用自动恢复。', 'warning');
@@ -491,7 +499,7 @@ async function installOmp(omp: OmpAPI, target: Target) {
       ctx.ui.notify('无法确认目标提供商未被其他扩展接管，已跳过自动恢复。', 'warning');
       return;
     }
-    omp.registerProvider(target.provider, {
+    const recovery: { stream: Stream } = {
       stream(model, context, options) {
         // A catalog refresh can change a model's API after registration.
         if (model.api === 'openai-responses') return adapters.streamOpenAIResponses(model, context, options);
@@ -524,11 +532,19 @@ async function installOmp(omp: OmpAPI, target: Target) {
         const source: OmpStream = builtin(model, context, request);
         const output: OmpStream = new AssistantMessageEventStream();
         void forward(source, output, (error, committed) => {
-          if (window !== budget || options.signal?.aborted || ctx.hasPendingMessages() ||
+          if (window !== budget || options.signal?.aborted ||
               options.sessionId !== ctx.sessionManager.getSessionId()) return error;
           const current = ctx.models.current();
           if (!matchesTarget(target, current) || current.id !== model.id) return error;
           const hint = committed ? classifyError(target, current, error, 'omp', true) : classify(target, current, error, 'omp');
+          if (ctx.hasPendingMessages()) {
+            if (hint === 'compact') ctx.ui.notify('轮次超限，有待处理的消息，未自动压缩。', 'warning');
+            return error;
+          }
+          if (hint === 'compact' && (!setting('compaction.enabled') || !setting('compaction.autoContinue'))) {
+            ctx.ui.notify('轮次超限，未开启自动压缩或自动继续。', 'warning');
+            return error;
+          }
           // OMP can retry empty, thinking-only and proven unexecuted tool turns.
           // Pace those requests without scheduling another retry or changing the host's budget.
           const nativeRetry = !hint && error.errorId === OMP_TRANSIENT &&
@@ -554,9 +570,11 @@ async function installOmp(omp: OmpAPI, target: Target) {
             // Its preserved-turn path requires a transient error and a premature close.
             return { ...error, errorMessage: `Service temporarily unavailable: ${error.errorMessage} (stream closed before a finish_reason was received)` };
           }
-          if (!action) return error;
+          if (!action) {
+            if (hint === 'compact') ctx.ui.notify('轮次超限，本次任务已尝试过自动压缩。', 'warning');
+            return error;
+          }
           if (action === 'compact') {
-            if (!setting('compaction.enabled') || !setting('compaction.autoContinue')) return error;
             try { prepareShort?.(ctx, current, context.messages); } catch { /* Leave the native policy intact. */ }
           }
           return normalized(error, action);
@@ -566,6 +584,15 @@ async function installOmp(omp: OmpAPI, target: Target) {
         });
         return output;
       },
+    };
+    omp.registerProvider(target.provider, recovery);
+    // Ordinary subagents share the registry and clear extension sources on startup.
+    // Recheck ownership after the batch, never replace a competing stream or reset the run budget.
+    const mirror = ctx.modelRegistry.subscribeMirror(({ changes }) => {
+      if (!changes.some(c => c.kind === 'clearSources' || c.kind === 'syncSources')) return;
+      if (unsubscribe !== mirror.unsubscribe || !eligible() || !unclaimed(ctx.modelRegistry, target.provider)) return;
+      omp.registerProvider(target.provider, recovery);
     });
+    unsubscribe = mirror.unsubscribe;
   });
 }

@@ -130,6 +130,8 @@ const cases = {
   disabledBudget: { retries: 0, expected: 1, stop: true },
   noContinue: { omp: true, limit: true, noContinue: true, expected: 1, stop: true },
   conflict: { omp: true, conflict: true, expected: 1, stop: true },
+  multi: { omp: true, multi: true, limit: true, expected: 4 },
+  multiRepeat: { omp: true, multi: true, limit: true, failures: 2, expected: 4, stop: true },
 };
 
 function history(file, cwd, model, provider, short) {
@@ -156,7 +158,7 @@ async function run(cli, name, c) {
   const gaps = [];
   let failedAt, abortTimer;
   let failures = 0, success = false, child, summaries = 0;
-  const step = c.tools ? 1 : 0;
+  const step = c.multi ? 2 : c.tools ? 1 : 0;
   const output = join(home, 'generated.js');
   const starts = [], ends = [], failedWrites = [];
   const retryWrite = c.retryWrite === true;
@@ -168,8 +170,10 @@ async function run(cli, name, c) {
     for await (const buf of req) raw += buf;
     const body = JSON.parse(raw);
     // OMP may also run capability probes and per-summary requests.
-    const main = body.tools?.some(t => t.function?.name === 'read');
-    const summary = c.limit && !main && body.messages.length > 1 && messages.length > 0;
+    const main = body.tools?.some(t => t.function?.name === (c.multi ? 'task' : 'read'));
+    const childRequest = c.multi && !main && body.tools?.some(t => t.function?.name === 'read');
+    const summary = c.limit && !main && body.messages.length > 1 && messages.length > 0 &&
+      (!c.multi || (!body.tools?.length && messages.length > step));
     if (summary) summaries++;
     if (summary && c.summaryError) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -208,13 +212,21 @@ async function run(cli, name, c) {
     if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
-        message: c.vision ? limit100 : c.limit ? limit : c.error ?? site() } }));
+        message: c.vision || c.multi ? limit100 : c.limit ? limit : c.error ?? site() } }));
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const send = data => res.write(`data: ${JSON.stringify(data)}\n\n`);
     const chunk = (delta, finish_reason = null) => send({ id: 'fixture', object: 'chat.completion.chunk',
       created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] });
-    if (main && c.tools && messages.length === 1) {
+    if (main && c.multi && messages.length <= step) {
+      const launch = messages.length === 1;
+      const args = launch ? { i: 'Starting children', context: 'Return the requested label.', wake: 'all',
+        tasks: ['Red', 'Blue'].map(name => ({ name, task: `Return CHILD_${name}`, solutionSpace: 'one label' })) }
+        : { i: 'Waiting for children' };
+      chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${messages.length}`, type: 'function',
+        function: { name: launch ? 'task' : 'wait', arguments: JSON.stringify(args) } }] });
+      chunk({}, 'tool_calls');
+    } else if (main && c.tools && messages.length === 1) {
       chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'read_01', type: 'function',
         function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
       chunk({}, 'tool_calls');
@@ -243,7 +255,8 @@ async function run(cli, name, c) {
         function: { name: 'write', arguments: JSON.stringify({ path: output, content: complete }) } }] });
       chunk({}, 'tool_calls');
     } else {
-      chunk({ role: 'assistant', content: main ? ok : 'SYNTHETIC_SUMMARY' });
+      const label = childRequest && JSON.stringify(body.messages).match(/CHILD_(Red|Blue)/)?.[0];
+      chunk({ role: 'assistant', content: main ? ok : label || 'SYNTHETIC_SUMMARY' });
       chunk({}, 'stop');
     }
     res.end('data: [DONE]\n\n');
@@ -294,7 +307,7 @@ async function run(cli, name, c) {
     const config = JSON.stringify({ retry, compaction });
     writeFileSync(configPath, config);
     writeFileSync(join(home, 'example.txt'), result);
-    const args = ['--offline', '--mode', 'rpc', '--tools', c.partialWrite ? 'read,write' : 'read', '--model', `${provider}/${model.id}`];
+    const args = ['--offline', '--mode', 'rpc', '--tools', c.multi ? 'read,task,wait' : c.partialWrite ? 'read,write' : 'read', '--model', `${provider}/${model.id}`];
     if (omp) args.push('--no-title', '--no-skills', '--no-rules', '--no-lsp', '--no-context-files', '--no-ui');
     const sessions = join(dir, 'sessions', 'synthetic');
     const file = join(sessions, 'example.jsonl');
@@ -423,6 +436,14 @@ async function run(cli, name, c) {
       }
     }
     if (c.tools) assert.equal(JSON.stringify(messages.at(-1)).split(result).length, 2, info + ' missing tool result');
+    if (c.multi) {
+      for (const label of ['CHILD_Red', 'CHILD_Blue']) {
+        for (const request of messages.slice(step)) {
+          const results = request.filter(m => m.role === 'tool').map(m => m.content).join('\n');
+          assert.equal(results.split(label).length, 2, info + ` lost or duplicated ${label}`);
+        }
+      }
+    }
     if (c.limit) {
       assert.equal(messages[0].filter(m => m.role === 'assistant').length, 100, info + ' fixture not loaded');
       const checkpoints = readFileSync(file, 'utf8').trim().split('\n').map(row => JSON.parse(row))
