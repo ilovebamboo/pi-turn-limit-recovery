@@ -106,14 +106,17 @@ const cases = {
   address: { address: true, expected: 1, stop: true },
   missing: { missing: true, expected: 1, stop: true },
   ordinary: { failures: 0, expected: 1 },
-  regression: { limit: true, regression: true, tools: true, vision: true, expected: 3 },
-  regressionRepeat: { limit: true, regression: true, short: true, failures: 2, expected: 3 },
-  regressionSnap: { omp: true, limit: true, regression: true, snap: true, vision: true, tools: true, failures: 3, expected: 5 },
-  regressionStop: { limit: true, regression: true, failures: 7, expected: 5, stop: true },
-  regressionBudget: { limit: true, regression: true, failures: 4, retries: 1, expected: 3, stop: true },
-  regressionDisabled: { limit: true, regression: true, failures: 2, disabled: true, expected: 2, stop: true },
-  regressionCancel: { limit: true, regression: true, failures: 2, cancel: true, expected: 2, stop: true },
-  regressionProgress: { limit: true, regression: true, afterProgress: true, expected: 4 },
+  regression: { regression: true, tools: true, vision: true, expected: 3 },
+  regressionRepeat: { regression: true, short: true, failures: 2, expected: 3 },
+  regressionLong: { omp: true, regression: true, long: true, vision: true, tools: true, failures: 3, expected: 5 },
+  regressionStop: { regression: true, short: true, failures: 51, stop: true },
+  regressionBudget: { regression: true, short: true, failures: 20, retries: 1, expected: 21 },
+  regressionDisabled: { regression: true, disabled: true, expected: 1, stop: true },
+  regressionZero: { regression: true, retries: 0, expected: 1, stop: true },
+  regressionCancel: { regression: true, abortWait: true, expected: 1, stop: true },
+  regressionNoCompact: { regression: true, noCompact: true, noContinue: true },
+  regressionProgress: { regression: true, afterProgress: true, expected: 4 },
+  limitProgress: { limit: true, afterProgress: true, expected: 4 },
   long: { limit: true },
   short: { limit: true, short: true },
   shortTools: { limit: true, short: true, tools: true, expected: 3 },
@@ -169,8 +172,7 @@ async function run(cli, name, c) {
   let failedAt, abortTimer;
   let failures = 0, success = false, child, summaries = 0;
   const step = c.multi ? 2 : c.tools ? 1 : 0;
-  const turns = c.regression ? 16 : 100;
-  const postCompact = c.regression && c.failures > 1;
+  const turns = c.regression || c.afterProgress ? 16 : 100;
   const output = join(home, 'generated.js');
   const starts = [], ends = [], failedWrites = [];
   const retryWrite = c.retryWrite === true;
@@ -184,7 +186,7 @@ async function run(cli, name, c) {
     // OMP may also run capability probes and per-summary requests.
     const main = body.tools?.some(t => t.function?.name === (c.multi ? 'task' : 'read'));
     const childRequest = c.multi && !main && body.tools?.some(t => t.function?.name === 'read');
-    const summary = c.limit && !main && body.messages.length > 1 && messages.length > 0 &&
+    const summary = (c.limit || c.regression) && !main && body.messages.length > 1 && messages.length > 0 &&
       (!c.multi || (!body.tools?.length && messages.length > step));
     if (summary) summaries++;
     if (summary && c.summaryError) {
@@ -222,11 +224,12 @@ async function run(cli, name, c) {
         message: c.structuredCode ? detail : `model_not_found · ${detail}` } }));
     }
     const turnLimit = c.afterProgress ? messages.length === 1 || messages.length === 3 :
-      c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1);
+      (c.limit || c.regression) && messages.length > step && messages.length <= step + (c.failures ?? 1);
     if (main && (c.status || turnLimit)) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
       if (c.regression) {
-        if (postCompact && messages.length > step + 1) failedAt = performance.now();
+        failedAt = performance.now();
+        if (c.abortWait) abortTimer = setTimeout(() => child.stdin.write('{"type":"abort"}\n'), 250);
         return res.end(JSON.stringify({ error: regression }));
       }
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
@@ -248,7 +251,7 @@ async function run(cli, name, c) {
       chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'read_01', type: 'function',
         function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
       chunk({}, 'tool_calls');
-    } else if (main && !c.limit && failures < (c.failures ?? 1)) {
+    } else if (main && !c.limit && !c.regression && failures < (c.failures ?? 1)) {
       failures++;
       chunk({ role: 'assistant', content: c.visible ? 'PARTIAL_OUTPUT' : ' ' });
       chunk({ reasoning_content: 'SYNTHETIC_THINKING' });
@@ -304,12 +307,15 @@ async function run(cli, name, c) {
           return streamOpenAICompletions(...args);
         } });
       }`);
+    const observations = join(home, 'keep-recent.log');
     if (omp && c.short) writeFileSync(join(dir, 'extensions/observer.ts'), `
+      import { appendFileSync } from 'node:fs';
       import { lookup } from '@oh-my-pi/pi-coding-agent/config/registry';
       export default function (pi) {
         const keep = lookup('compaction.keepRecentTokens');
-        pi.on('before_agent_start', () => process.stderr.write('FIXTURE_START_' + keep.get(pi.pi.settings) + '\\n'));
-        pi.on('agent_end', () => process.stderr.write('FIXTURE_END_' + keep.get(pi.pi.settings) + '\\n'));
+        for (const event of ['before_agent_start', 'agent_end']) {
+          pi.on(event, () => appendFileSync(${JSON.stringify(observations)}, event + ':' + keep.get(pi.pi.settings) + '\\n'));
+        }
       }`);
     mkdirSync(join(home, '.config'));
     if (!c.missing) writeFileSync(join(home, '.config/pi-turn-limit-recovery.json'), JSON.stringify({
@@ -317,7 +323,8 @@ async function run(cli, name, c) {
     const catalog = c.paused ? [model, {...model, id: 'gpt-6-astra', name: 'Suggested fallback'}] : [model];
     writeFileSync(join(dir, omp ? 'models.yml' : 'models.json'), JSON.stringify({ providers: {
       [provider]: { baseUrl, api: 'openai-completions', apiKey: 'synthetic-test', models: catalog } } }));
-    const retry = { enabled: !c.disabled, maxRetries: c.retries ?? 8, baseDelayMs: c.cancel ? 1500 : 30 };
+    const retry = { enabled: !c.disabled, maxRetries: c.retries ?? 8,
+      baseDelayMs: c.cancel || (c.regression && c.abortWait) ? 1500 : c.regression && c.short ? 2 : 30 };
     if (!omp) retry.provider = { maxRetries: 0 };
     const compaction = { enabled: !c.noCompact, keepRecentTokens: 20000 };
     if (omp) compaction.autoContinue = !c.noContinue;
@@ -329,9 +336,9 @@ async function run(cli, name, c) {
     if (omp) args.push('--no-title', '--no-skills', '--no-rules', '--no-lsp', '--no-context-files', '--no-ui');
     const sessions = join(dir, 'sessions', 'synthetic');
     const file = join(sessions, 'example.jsonl');
-    if (c.limit || (c.partialWrite && !omp)) {
+    if (c.limit || c.regression || (c.partialWrite && !omp)) {
       mkdirSync(sessions, { recursive: true });
-      const padding = c.short || c.partialWrite ? '' : ' XYZ'.repeat((c.snap ? 40000 : 20000) / turns);
+      const padding = c.short || c.partialWrite ? '' : ' XYZ'.repeat((c.long ? 40000 : 20000) / turns);
       history(file, home, model, provider, turns, padding);
       if (!omp) args.push('--session-dir', sessions);
       args.push('--session', file);
@@ -344,7 +351,7 @@ async function run(cli, name, c) {
       SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC,
       PATHEXT: process.env.PATHEXT, PI_NATIVES_DIR: join(process.env.USERPROFILE, '.omp', 'natives'), OMP_DAEMON_IDLE_GRACE_MS: '1',
     });
-    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced || postCompact ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced || c.regression ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
     const send = data => child.stdin.write(JSON.stringify(data) + '\n');
     let diagnostics = '';
     child.stderr.on('data', data => { diagnostics += data; });
@@ -376,7 +383,7 @@ async function run(cli, name, c) {
         }
         if (e.message.stopReason === 'stop' && JSON.stringify(e.message.content).includes(ok)) success = true;
       }
-      if (c.abortWait && e.type === 'message_end' && e.message?.stopReason === 'error') {
+      if (c.abortWait && !c.regression && e.type === 'message_end' && e.message?.stopReason === 'error') {
         abortTimer = setTimeout(() => send({ type: 'abort' }), 500);
       }
       if (e.type === 'auto_retry_start' && c.cancel) send({ type: 'abort_retry' });
@@ -388,12 +395,15 @@ async function run(cli, name, c) {
     const info = `${cli}/${name} calls=${messages.length} outcomes=${outcomes} retries=${count('auto_retry_start')} settled=${settled}`;
     assert.ok(!/Failed to load extension|Extension error/i.test(diagnostics), info + ' load failure');
     assert.ok(settled, info);
-    assert.equal(messages.length, c.expected ?? 2, info);
+    if (name === 'regressionStop') assert.ok(messages.length >= 21 && messages.length <= 51, info);
+    else assert.equal(messages.length, c.expected ?? 2, info);
     for (const request of messages) assert.equal(JSON.stringify(request).split(task).length, 2, info + ' task missing or duplicated');
     if (c.conflict) assert.ok(diagnostics.includes('FIXTURE_OWNER_ACTIVE'), info + ' owner lost');
     if (omp && c.short) {
-      assert.ok(diagnostics.includes('FIXTURE_START_20000') && diagnostics.includes('FIXTURE_END_20000'), info + ' settings not restored');
-      assert.ok(!/FIXTURE_END_(?!20000)/.test(diagnostics), info + ' runtime override leaked');
+      const observed = readFileSync(observations, 'utf8').trim().split('\n');
+      assert.equal(observed[0], 'before_agent_start:20000', info + ' initial settings');
+      assert.ok(observed.includes('agent_end:20000'), info + ' settings not restored');
+      assert.ok(observed.every(row => row.endsWith(':20000')), info + ' runtime override leaked');
     }
     assert.equal(JSON.parse(readFileSync(configPath,'utf8')).compaction.keepRecentTokens, 20000, info);
     assert.equal(success, !c.stop, info);
@@ -404,15 +414,21 @@ async function run(cli, name, c) {
     }
     if (c.groupMissing) assert.match(errors[0], c.structuredCode ? /404 Model .*upstream_404 code=model_not_found/ : /404 model_not_found .*upstream_404/, info);
     if (c.error === badResponse.error) assert.equal(errors[0], c.error, info);
-    if (postCompact) {
-      const compacted = messages[step + 1];
-      if (c.snap) assert.match(JSON.stringify(compacted), /"image_url"/, info + ' expected Snapcompact archive');
-      for (const retried of messages.slice(step + 2)) assert.deepEqual(retried, compacted, info + ' changed compacted messages');
+    if (c.regression) {
+      assert.equal(summaries, 0, info + ' unexpected summary');
+      assert.equal(messages[0].filter(m => m.role === 'assistant').length, turns, info + ' fixture not loaded');
       assert.ok(requestedModels.every(id => id === model.id), info + ' changed model');
-      assert.equal(count('auto_retry_start'), c.cancel ? 1 : messages.length - step - 2, info);
+      assert.equal(count('auto_retry_start'), 0, info + ' double scheduled a native retry');
+      assert.equal(gaps.length, c.afterProgress ? 2 : messages.length - step - 1, info);
+      for (const [i, ms] of gaps.entries()) {
+        const delay = retry.baseDelayMs * 2 ** (c.afterProgress ? 0 : Math.min(i, 3));
+        assert.ok(ms >= delay - 2, `${info} early retry ${i + 1}: ${ms}`);
+      }
+      const entries = readFileSync(file, 'utf8').trim().split('\n').map(row => JSON.parse(row));
+      assert.ok(!entries.some(entry => entry.type === 'compaction'), info + ' history compacted');
     }
-    if (c.resume || c.paced || name === 'upstream' || (omp && (name === 'h2' || postCompact))) {
-      assert.equal(gaps.length, messages.length - step - (postCompact ? 2 : 1), info);
+    if (c.resume || c.paced || name === 'upstream' || (omp && name === 'h2')) {
+      assert.equal(gaps.length, messages.length - step - 1, info);
       for (const [i, ms] of gaps.entries()) {
         assert.ok(ms >= [3000,5000,8000,10000,10000,10000][i] - 40, `${info} early retry ${i + 1}: ${ms}`);
       }
@@ -463,8 +479,13 @@ async function run(cli, name, c) {
     }
     if (c.tools || c.afterProgress) assert.equal(JSON.stringify(messages.at(-1)).split(result).length, 2, info + ' missing tool result');
     if (c.afterProgress) {
-      assert.deepEqual(outcomes, ['error', 'toolUse', 'error', 'stop'], info);
-      assert.ok(messages[1].length < messages[0].length && messages[3].length < messages[2].length, info + ' history not reduced twice');
+      assert.deepEqual(outcomes.filter(reason => reason !== 'error'), ['toolUse', 'stop'], info);
+      if (c.limit) {
+        assert.ok(messages[1].length < messages[0].length && messages[3].length < messages[2].length, info + ' history not reduced twice');
+      } else {
+        assert.deepEqual(messages[1], messages[0], info + ' changed first retry');
+        assert.deepEqual(messages[3], messages[2], info + ' changed retry after tool');
+      }
     }
     if (c.multi) {
       for (const label of ['CHILD_Red', 'CHILD_Blue']) {
@@ -487,7 +508,7 @@ async function run(cli, name, c) {
       if (!skip && !c.summaryError) assert.ok(messages.at(-1).length < messages[step].length, info + ' not reduced');
     } else {
       assert.equal(count('auto_compaction_start') + count('compaction_start'), 0, info);
-      if (!c.resume) {
+      if (!c.resume && !c.afterProgress) {
         for (const current of messages.slice(step + 1, c.freshWrite ? -1 : undefined)) {
           assert.ok(JSON.stringify(messages[step]) === JSON.stringify(current), info + ' changed messages');
         }

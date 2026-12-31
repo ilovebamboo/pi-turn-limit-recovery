@@ -19,7 +19,7 @@ test('recognizes the explicit turn-limit format before applying scope', () => {
   assert.equal(hasTurnLimitGuidance('session_turn_limit_exceeded: 当前会话达到 100 轮上限，请输入 /compact'), true);
 });
 
-test('compacts a history regression once, without requiring a numeric turn cap', () => {
+test('retries history regressions without using the numeric turn compaction allowance', () => {
   const errorMessage = `400 ${regression} (type=upstream_error code=upstream_400)\nraw-http-request=/tmp/request.json`;
   const msg = { ...failure, errorMessage, errorStatus: 400, errorId: 400, content: [] };
   const hint = classify(target, model, msg, 'omp');
@@ -37,22 +37,27 @@ test('compacts a history regression once, without requiring a numeric turn cap',
   }
   assert.equal(classify(target, model, { ...msg, errorStatus: 503 }, 'omp'), undefined);
   assert.equal(classify(target, model, { ...msg, errorId: 503 }, 'omp'), undefined);
+  assert.equal(hasTurnLimitGuidance(errorMessage), false);
+  assert.equal(hasTurnLimitGuidance(piError), false);
   const budget = new RecoveryWindow();
-  assert.equal(budget.decide(hint), 'compact');
-  assert.equal(budget.decide(classify(target, model, { ...failure, errorMessage: explicitLimit })), undefined);
-  budget.progress();
-  assert.equal(budget.decide(hint), 'compact');
-  assert.equal(budget.decide(hint), 'retry');
-  assert.equal(budget.decide(hint), 'retry');
-  assert.equal(budget.decide(hint), 'retry');
-  assert.equal(budget.decide(hint), undefined);
-  budget.progress();
-  assert.equal(budget.decide(hint, 0), 'compact');
-  assert.equal(budget.decide(hint, 0), undefined);
-  budget.progress();
+  assert.equal(budget.nextRegression()?.attempt, 1);
   assert.equal(budget.decide('compact'), 'compact');
-  assert.equal(budget.decide(hint, 1), 'retry');
-  assert.equal(budget.decide(hint, 1), undefined);
+  assert.equal(budget.nextRegression()?.attempt, 2);
+  assert.equal(budget.decide('compact'), undefined);
+});
+
+test('draws one inclusive history retry limit per step, separate from ordinary retry hints', () => {
+  const draws = [0, 0.5, 1 - Number.EPSILON];
+  const budget = new RecoveryWindow(() => draws.shift() ?? assert.fail('redrew a spent retry limit'));
+  for (const limit of [20, 35, 50]) {
+    for (let attempt = 1; attempt <= limit; attempt++) {
+      assert.deepEqual(budget.nextRegression(), {attempt, limit});
+    }
+    assert.equal(budget.nextRegression(), undefined);
+    assert.equal(budget.nextRegression(), undefined);
+    assert.equal(budget.decide('probe'), 'retry');
+    budget.progress();
+  }
 });
 
 test('does not mistake rate limits, network errors, or incomplete messages for turn limits', () => {
