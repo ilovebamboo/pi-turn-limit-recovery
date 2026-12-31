@@ -40,22 +40,27 @@ const COMPACTION_GUIDANCE = /(?:\brun|\benter|请输入|输入)\s*\/compact\b/i;
 const TURN_LIMIT_NOTICE = /(?:reached|hit)\s*(?:the\s*)?\d+\s*(?:model\s*)?turns?(?:\s*limit)?|\d+\s*(?:model\s*)?(?:turns?|轮)[\s\S]{0,100}(?:limit|上限)|(?:limit|上限)[\s\S]{0,100}\d+\s*(?:model\s*)?(?:turns?|轮)/i;
 const HISTORY_REGRESSION = 'session_turn_limit_exceeded · invalid_request_error · session history turn regression detected; history-rewriting proxies are not supported, please use /compact';
 
-function hasTurnLimitGuidance(text: string): boolean {
-  if (!TURN_LIMIT_CODE.test(text)) return false;
-  if (COMPACTION_GUIDANCE.test(text) && TURN_LIMIT_NOTICE.test(text)) return true;
-  if (!text.includes(HISTORY_REGRESSION)) return false;
+function turnLimitHint(text: string): 'compact' | 'regression' | undefined {
+  if (!TURN_LIMIT_CODE.test(text)) return;
+  if (COMPACTION_GUIDANCE.test(text) && TURN_LIMIT_NOTICE.test(text)) return 'compact';
+  if (!text.includes(HISTORY_REGRESSION)) return;
   // Pi retains the relay JSON, including when it rechecks a normalized short-history failure.
   const detail = text.replace(/^context_length_exceeded: /, '');
   if (detail.startsWith('400: {')) {
     try {
       const error: unknown = JSON.parse(detail.slice(5));
-      return typeof error === 'object' && error !== null && 'message' in error && error.message === HISTORY_REGRESSION &&
-        'type' in error && error.type === 'upstream_error' && 'code' in error && error.code === 'upstream_400';
+      if (typeof error === 'object' && error !== null && 'message' in error && error.message === HISTORY_REGRESSION &&
+          'type' in error && error.type === 'upstream_error' && 'code' in error && error.code === 'upstream_400') return 'regression';
     } catch {
-      return false;
+      return;
     }
+  } else if (detail.replace(/^400 /, '').replace(/(?: \(type=upstream_error code=upstream_400\))?(?:\r?\nraw-http-request=[^\r\n]+)?$/, '') === HISTORY_REGRESSION) {
+    return 'regression';
   }
-  return detail.replace(/^400 /, '').replace(/(?: \(type=upstream_error code=upstream_400\))?(?:\r?\nraw-http-request=[^\r\n]+)?$/, '') === HISTORY_REGRESSION;
+}
+
+function hasTurnLimitGuidance(text: string): boolean {
+  return turnLimitHint(text) !== undefined;
 }
 
 const SITE_ERROR = /^站点出错了，请稍后重试；多次出现请联系管理员。\s*[（(]请求ID[：:]\s*[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}[）)]$/i;
@@ -67,7 +72,7 @@ const INTERRUPTED = /^Generation did not complete: the upstream response was int
 const GATEWAY = /^(?:HTTP )?(52[01245]|530)(?:[ :]+Upstream returned status \1(?: \(type=upstream_error param=upstream_\1\))?|: \{"code":"upstream_\1","message":"Upstream returned status \1","type":"upstream_error"\})?$/i;
 const RESUME_DELAYS = [3000, 5000, 8000, 10000, 10000, 10000];
 const RESUME_PROMPT = 'Continue from the interrupted response. Keep completed work and do not repeat text or actions already delivered.';
-const MAX_HINTS = { probe: 1, retry: 3, relay: 3, capacity: 6, resume: RESUME_DELAYS.length } as const;
+const MAX_HINTS = { probe: 1, retry: 3, relay: 3, regression: 3, capacity: 6, resume: RESUME_DELAYS.length } as const;
 type RecoveryHint = keyof typeof MAX_HINTS | 'compact' | undefined;
 type Host = 'pi' | 'omp';
 
@@ -124,7 +129,10 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
     if (status === undefined && !message.errorId && text === 'bad_response_status_code · openai_error') return 'relay';
   }
   if ((status === undefined || status === 400) && (!message.errorId || message.errorId === 400) &&
-      !/^(?:HTTP\s+)?(?!400\b)[45]\d\d\b/i.test(text) && hasTurnLimitGuidance(text)) return 'compact';
+      !/^(?:HTTP\s+)?(?!400\b)[45]\d\d\b/i.test(text)) {
+    const hint = turnLimitHint(text);
+    if (hint) return hint;
+  }
 
   // A structured native classification takes precedence over a textual hint.
   const gateway = GATEWAY.exec(text);
@@ -153,12 +161,12 @@ export class RecoveryWindow {
   }
 
   decide(action: RecoveryHint, limit = Infinity) {
-    this.consecutive++;
-    if (action === 'compact') {
+    if (action === 'compact' || (action === 'regression' && !this.compacted)) {
       if (this.compacted) return;
       this.compacted = true;
       return 'compact';
     }
+    this.consecutive++;
     if (!action || this.consecutive > Math.min(MAX_HINTS[action], limit) || this.hints >= 12) return;
     this.hints++;
     return 'retry';
@@ -279,14 +287,12 @@ export function installPi(pi: ExtensionAPI, target: Target) {
     } else {
       hint = classify(target, ctx.model, message);
     }
-    const action = budget.decide(hint);
-    if (!action) return;
+    if (!hint) return;
     const { retry, compaction } = pi.getSettings();
-    if (action === 'retry') {
-      if (retry?.enabled === false || retry?.maxRetries === 0) return;
-      return { message: normalized(message, action) };
-    }
-    if (compaction?.enabled === false) return;
+    if ((hint === 'compact' || hint === 'regression') && compaction?.enabled === false) return;
+    const action = budget.decide(hint, retry?.enabled === false ? 0 : retry?.maxRetries);
+    if (!action) return;
+    if (action === 'retry') return { message: normalized(message, action) };
     pending = { model: message.model, timestamp: message.timestamp };
 
     return { message: normalized(message, action) };
@@ -482,7 +488,7 @@ async function installOmp(omp: OmpAPI, target: Target) {
   const prepareShort = await shortHistorySupport(omp).catch(() => undefined);
   let budget = new RecoveryWindow();
   let streak = 0;
-  let pending: { session: string; model: string; after: number; textTurn?: Failure; continuing?: boolean } | undefined;
+  let pending: { session: string; model: string; after: number; regression: boolean; textTurn?: Failure; continuing?: boolean } | undefined;
   const reset = () => { budget = new RecoveryWindow(); streak = 0; pending = undefined; };
   // A session_stop continuation enters OMP's normal prompt preparation path.
   omp.on('before_agent_start', ({ prompt }: { prompt: string }) => {
@@ -545,7 +551,8 @@ async function installOmp(omp: OmpAPI, target: Target) {
           request = { ...options, async onPayload(...args) {
             const remaining = retry.after - performance.now();
             if (remaining > 0) {
-              ctx.ui.notify(`上游请求中断，等待 ${Math.ceil(remaining / 1000)} 秒后自动续跑。按 Esc 取消。`, 'warning');
+              const reason = retry.regression ? '压缩后上游仍拒绝会话历史' : '上游请求中断';
+              ctx.ui.notify(`${reason}，等待 ${Math.ceil(remaining / 1000)} 秒后自动重试。按 Esc 取消。`, 'warning');
               await wait(remaining, undefined, { signal: options.signal });
             }
             options.signal?.throwIfAborted();
@@ -563,11 +570,12 @@ async function installOmp(omp: OmpAPI, target: Target) {
           const current = ctx.models.current();
           if (!matchesTarget(target, current) || current.id !== model.id) return error;
           const hint = committed ? classifyError(target, current, error, 'omp', true) : classify(target, current, error, 'omp');
+          const turnLimit = hint === 'compact' || hint === 'regression';
           if (ctx.hasPendingMessages()) {
-            if (hint === 'compact') ctx.ui.notify('轮次超限，有待处理的消息，未自动压缩。', 'warning');
+            if (turnLimit) ctx.ui.notify('轮次超限，有待处理的消息，未自动恢复。', 'warning');
             return error;
           }
-          if (hint === 'compact' && (!setting('compaction.enabled') || !setting('compaction.autoContinue'))) {
+          if (turnLimit && (!setting('compaction.enabled') || !setting('compaction.autoContinue'))) {
             ctx.ui.notify('轮次超限，未开启自动压缩或自动继续。', 'warning');
             return error;
           }
@@ -576,17 +584,18 @@ async function installOmp(omp: OmpAPI, target: Target) {
           const nativeRetry = !hint && error.errorId === OMP_TRANSIENT &&
             isTransientUpstream(error, error.errorMessage?.trim() ?? '');
           if (committed && !hint && !nativeRetry) return error;
-          const limit = Number(setting('retry.maxRetries'));
-          if (hint !== 'compact' && (!setting('retry.enabled') || !limit)) return error;
-          const paced = hint === 'resume' || hint === 'relay';
+          const limit = setting('retry.enabled') ? Number(setting('retry.maxRetries')) : 0;
+          if (!turnLimit && !limit) return error;
+          const relay = hint === 'relay' || hint === 'regression';
+          const paced = hint === 'resume' || relay;
           const action = window.decide(hint, paced ? limit : Infinity);
-          if (nativeRetry || (action && paced)) {
+          if (nativeRetry || (action === 'retry' && paced)) {
             const delay = RESUME_DELAYS[Math.min(streak++, RESUME_DELAYS.length - 1)];
-            pending = { session, model: model.id, after: performance.now() + delay };
+            pending = { session, model: model.id, after: performance.now() + delay, regression: hint === 'regression' };
             if (nativeRetry) return error;
             // OMP treats these HTTP 400/404 relay errors as terminal even with a
             // textual retry prefix. Preserve the status, model and diagnostic.
-            if (hint === 'relay') return { ...error, errorId: OMP_TRANSIENT };
+            if (relay) return { ...error, errorId: OMP_TRANSIENT };
             if (!committed) return normalized(error, 'retry');
             if (!error.content.some(block => block.type === 'toolCall')) {
               pending.textTurn = error;
@@ -597,7 +606,8 @@ async function installOmp(omp: OmpAPI, target: Target) {
             return { ...error, errorMessage: `Service temporarily unavailable: ${error.errorMessage} (stream closed before a finish_reason was received)` };
           }
           if (!action) {
-            if (hint === 'compact') ctx.ui.notify('自动压缩后仍收到轮次错误，期间模型未成功推进。已停止自动续跑。', 'warning');
+            if (hint === 'regression') ctx.ui.notify(limit ? '压缩后上游仍拒绝会话历史，已达到自动重试上限。' : '压缩后上游仍拒绝会话历史，未开启重试。', 'warning');
+            if (hint === 'compact') ctx.ui.notify('压缩后仍达到轮次上限，已停止自动续跑。', 'warning');
             return error;
           }
           if (action === 'compact') {
