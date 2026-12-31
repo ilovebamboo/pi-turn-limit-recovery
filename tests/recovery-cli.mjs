@@ -108,6 +108,7 @@ const cases = {
   ordinary: { failures: 0, expected: 1 },
   regression: { limit: true, regression: true, tools: true, vision: true, expected: 3 },
   regressionRepeat: { limit: true, regression: true, short: true, failures: 2, expected: 2, stop: true },
+  regressionProgress: { limit: true, regression: true, afterProgress: true, expected: 4 },
   long: { limit: true },
   short: { limit: true, short: true },
   shortTools: { limit: true, short: true, tools: true, expected: 3 },
@@ -215,7 +216,9 @@ async function run(cli, name, c) {
         code: c.structuredCode ? 'model_not_found' : undefined,
         message: c.structuredCode ? detail : `model_not_found · ${detail}` } }));
     }
-    if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
+    const turnLimit = c.afterProgress ? messages.length === 1 || messages.length === 3 :
+      c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1);
+    if (main && (c.status || turnLimit)) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
       if (c.regression) return res.end(JSON.stringify({ error: regression }));
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
@@ -233,7 +236,7 @@ async function run(cli, name, c) {
       chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${messages.length}`, type: 'function',
         function: { name: launch ? 'task' : 'wait', arguments: JSON.stringify(args) } }] });
       chunk({}, 'tool_calls');
-    } else if (main && c.tools && messages.length === 1) {
+    } else if (main && ((c.tools && messages.length === 1) || (c.afterProgress && messages.length === 2))) {
       chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'read_01', type: 'function',
         function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
       chunk({}, 'tool_calls');
@@ -410,7 +413,7 @@ async function run(cli, name, c) {
         }
       }
     }
-    const executions = step + skippedTools + (c.freshWrite ? 1 : 0);
+    const executions = step + skippedTools + (c.freshWrite || c.afterProgress ? 1 : 0);
     assert.equal(starts.length, executions, info);
     assert.equal(ends.length, executions, info);
     if (c.partialTool || c.partialWrite) assert.equal(skippedTools, omp ? 1 : 0, info);
@@ -442,7 +445,11 @@ async function run(cli, name, c) {
         }
       }
     }
-    if (c.tools) assert.equal(JSON.stringify(messages.at(-1)).split(result).length, 2, info + ' missing tool result');
+    if (c.tools || c.afterProgress) assert.equal(JSON.stringify(messages.at(-1)).split(result).length, 2, info + ' missing tool result');
+    if (c.afterProgress) {
+      assert.deepEqual(outcomes, ['error', 'toolUse', 'error', 'stop'], info);
+      assert.ok(messages[1].length < messages[0].length && messages[3].length < messages[2].length, info + ' history not reduced twice');
+    }
     if (c.multi) {
       for (const label of ['CHILD_Red', 'CHILD_Blue']) {
         for (const request of messages.slice(step)) {
@@ -456,7 +463,7 @@ async function run(cli, name, c) {
       const checkpoints = readFileSync(file, 'utf8').trim().split('\n').map(row => JSON.parse(row))
         .filter(e => e.type === 'compaction');
       const skip = c.noCompact || c.alias || c.noContinue;
-      assert.equal(checkpoints.length, skip || c.summaryError ? 0 : 1, info + ' checkpoints');
+      assert.equal(checkpoints.length, skip || c.summaryError ? 0 : c.afterProgress ? 2 : 1, info + ' checkpoints');
       // A vision-capable OMP model can use a local snapcompact archive instead of a summary call.
       if (omp && c.vision && !summaries) {
         assert.ok(JSON.stringify(messages.at(-1)).includes('image_url'), info + ' missing local archive');

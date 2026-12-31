@@ -38,8 +38,10 @@ test('compacts a history regression once, without requiring a numeric turn cap',
   assert.equal(classify(target, model, { ...msg, errorId: 503 }, 'omp'), undefined);
   const budget = new RecoveryWindow();
   assert.equal(budget.decide(classify(target, model, msg, 'omp')), 'compact');
-  budget.progress();
   assert.equal(budget.decide(classify(target, model, { ...failure, errorMessage: explicitLimit })), undefined);
+  budget.progress();
+  assert.equal(budget.decide(classify(target, model, msg, 'omp')), 'compact');
+  assert.equal(budget.decide(classify(target, model, msg, 'omp')), undefined);
 });
 
 test('does not mistake rate limits, network errors, or incomplete messages for turn limits', () => {
@@ -135,6 +137,7 @@ test('consecutive failures share a budget, even when the relay changes IDs or re
   assert.equal(w.decide('compact'),'compact');
   w.progress();
   assert.equal(w.decide('probe'),'retry');
+  assert.equal(w.decide('compact'),'compact');
   assert.equal(w.decide('compact'),undefined);
   for(let n=0;n<8;n++) { w.progress(); assert.equal(w.decide('capacity'),'retry'); }
   w.progress();
@@ -296,7 +299,7 @@ test('Pi keeps scope, retry settings and output guards on the draft exception', 
   assert.equal(draft().finish(), undefined);
 });
 
-test('Pi preserves the ID, delegates retries, and allows at most one compaction per run', () => {
+test('Pi preserves the ID, delegates retries, and requires progress before another compaction', () => {
   let handler: ((event: any, ctx: any) => unknown) | undefined;
   let settled: (() => void) | undefined;
   installPi({
@@ -317,6 +320,11 @@ test('Pi preserves the ID, delegates retries, and allows at most one compaction 
   assert.match(transformed.message.errorMessage, /^context_length_exceeded:/);
   assert.equal(matched.errorMessage, explicitLimit);
 
+  assert.equal(handler({ message: matched }, ctx), undefined);
+  handler({ message: { ...failure, stopReason: 'aborted' } }, ctx);
+  assert.equal(handler({ message: matched }, ctx), undefined);
+  handler({ message: { ...failure, stopReason: 'toolUse' } }, ctx);
+  assert.ok(handler({ message: matched }, ctx));
   assert.equal(handler({ message: matched }, ctx), undefined);
   assert.ok(settled);
   settled();
