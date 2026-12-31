@@ -38,9 +38,24 @@ function matchesTarget(target: Target, model?: Model): model is Model {
 const TURN_LIMIT_CODE = /(?:^|[^a-z0-9_])session_turn_limit_exceeded(?:$|[^a-z0-9_])/i;
 const COMPACTION_GUIDANCE = /(?:\brun|\benter|请输入|输入)\s*\/compact\b/i;
 const TURN_LIMIT_NOTICE = /(?:reached|hit)\s*(?:the\s*)?\d+\s*(?:model\s*)?turns?(?:\s*limit)?|\d+\s*(?:model\s*)?(?:turns?|轮)[\s\S]{0,100}(?:limit|上限)|(?:limit|上限)[\s\S]{0,100}\d+\s*(?:model\s*)?(?:turns?|轮)/i;
+const HISTORY_REGRESSION = 'session_turn_limit_exceeded · invalid_request_error · session history turn regression detected; history-rewriting proxies are not supported, please use /compact';
 
 function hasTurnLimitGuidance(text: string): boolean {
-  return TURN_LIMIT_CODE.test(text) && COMPACTION_GUIDANCE.test(text) && TURN_LIMIT_NOTICE.test(text);
+  if (!TURN_LIMIT_CODE.test(text)) return false;
+  if (COMPACTION_GUIDANCE.test(text) && TURN_LIMIT_NOTICE.test(text)) return true;
+  if (!text.includes(HISTORY_REGRESSION)) return false;
+  // Pi retains the relay JSON, including when it rechecks a normalized short-history failure.
+  const detail = text.replace(/^context_length_exceeded: /, '');
+  if (detail.startsWith('400: {')) {
+    try {
+      const error: unknown = JSON.parse(detail.slice(5));
+      return typeof error === 'object' && error !== null && 'message' in error && error.message === HISTORY_REGRESSION &&
+        'type' in error && error.type === 'upstream_error' && 'code' in error && error.code === 'upstream_400';
+    } catch {
+      return false;
+    }
+  }
+  return detail.replace(/^400 /, '').replace(/(?: \(type=upstream_error code=upstream_400\))?(?:\r?\nraw-http-request=[^\r\n]+)?$/, '') === HISTORY_REGRESSION;
 }
 
 const SITE_ERROR = /^站点出错了，请稍后重试；多次出现请联系管理员。\s*[（(]请求ID[：:]\s*[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}[）)]$/i;
@@ -405,9 +420,15 @@ async function shortHistorySupport(omp: OmpAPI) {
     const tokenizer = new Tokenizer(model);
     if (prepareCompaction(entries, settings, model, tokenizer)) return;
     const tokens = tokenizer.countMessages(messages);
-    const size = Math.min(settings.keepRecentTokens - 1, Math.floor(tokens * 0.75));
+    let size = Math.min(settings.keepRecentTokens - 1, Math.floor(tokens * 0.75));
     if (!Number.isSafeInteger(size) || size < 1) return;
-    const plan = prepareCompaction(entries, { ...settings, keepRecentTokens: size }, model, tokenizer);
+    const preview = (keepRecentTokens: number) => prepareCompaction(entries, { ...settings, keepRecentTokens }, model, tokenizer);
+    let plan = preview(size);
+    // Request overhead can exceed the history itself. Preview a smaller tail before giving up.
+    if (!plan && size > 1) {
+      size = Math.floor(size / 2);
+      plan = preview(size);
+    }
     if (!plan?.recentEntryIds.includes(user.id) || !plan.messagesToSummarize.some(
       (m: { role: string }) => m.role === 'assistant')) return;
     keep.override(scope, size);
