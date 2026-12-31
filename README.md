@@ -1,14 +1,12 @@
 # Pi 与 OMP 会话轮次超限和临时错误恢复
 
-`extensions/turn-limit-recovery.ts` 是两端共用的唯一插件入口。它在指定中转返回已知错误时，向当前 CLI 提供重试或压缩提示。普通故障重试沿用原任务上下文。只有中转明确要求压缩的轮次上限或历史轮次回退错误才触发压缩恢复。插件不会按第 100 次请求定时压缩，也不会发送额外的用户消息。
+`extensions/turn-limit-recovery.ts` 是两端共用的唯一插件入口。它在指定中转返回已知错误时，向当前 CLI 提供重试或压缩提示。历史轮次回退只重试，不压缩。只有中转明确给出数字轮次上限和压缩指引时，插件才请求压缩。插件不会按第 100 次请求定时压缩。
 
 本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。仓库包含 `package.json`，其中同时声明了 Pi 的 `pi.extensions` 和 OMP 的 `omp.extensions`。两端可以分别使用各自的原生 Git 插件管理命令。没有有效白名单时插件不会启用。
 
-**1.2.4 支持压缩后仍收到历史轮次回退错误时自动重试。** Pi 和 OMP 保留已压缩的上下文和原模型，最多再重试 3 次，不重复压缩。OMP 按 3、5、8 秒等待，Pi 使用本机重试间隔。重试开关和更低的次数上限仍生效。连续收到数字轮次上限或普通 400 不触发这项重试。
+**1.2.5 将历史轮次回退改为直接重试。** 即使提示中包含 `please use /compact`，Pi 和 OMP 也保留原上下文和原模型。首次报错时随机选定 20 到 50 次重试上限，不含初次请求。每次等待时显示进度，按 Esc 可取消。模型成功返回工具调用或正常回答后，下一段失败重新抽取上限。持续拒绝会增加请求次数和潜在费用，达到上限后停止，不转入压缩。宿主按上下文容量触发的压缩仍由宿主设置控制。
 
 **1.2.3 允许长任务在取得新进展后再次自动压缩。** 压缩后模型成功返回工具调用或正常回答，再遇到轮次错误时可以再次恢复。若模型连续报错，插件只触发一次压缩。
-
-**1.2.2 支持 Pi 和 OMP 的历史轮次回退错误。** 收到带有 `session history turn regression detected` 和 `please use /compact` 的完整轮次错误时，自动压缩后续跑。普通 HTTP 400 不触发。
 
 **1.2.1 在 OMP 中自动重试特定的混合供应商暂停提示。** 保留原模型不变，按 3、5、8 秒间隔最多重试 3 次，让中转重新路由。仅匹配当前模型的完整中英错误和 HTTP 400；普通 400、鉴权错误及其他状态不会触发。
 
@@ -93,7 +91,7 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 | 错误类型 | 插件的处理 |
 | --- | --- |
 | `session_turn_limit_exceeded` 同时带数字轮次上限和 `/compact` 指引 | 数字可以变化。连续失败期间最多触发一次压缩恢复。 |
-| `session_turn_limit_exceeded` 提示 `session history turn regression detected; history-rewriting proxies are not supported, please use /compact` | 无需数字上限。与数字轮次上限共用同一次压缩机会。压缩后若仍收到历史回退错误，使用已压缩的历史退避重试，最多 3 次。模型成功推进后恢复压缩机会。 |
+| `session_turn_limit_exceeded` 提示 `session history turn regression detected; history-rewriting proxies are not supported, please use /compact` | 保留原模型、消息和工具结果，直接退避重试，单独使用 20 到 50 次的浮动上限。插件不触发压缩，也不消耗数字轮次上限的压缩机会。 |
 | 完整的“站点出错了”提示和请求 UUID、明确允许重试的提前断流、特定网关错误 | 连续失败的前 3 次可提示重试。保留原文和请求 ID。 |
 | 指定的账号并发已满、无可用账号等提示 | 连续失败的前 6 次可提示重试。已由 CLI 识别的普通 HTTP 503 仍按原生规则处理。 |
 | `请求 OpenAI Responses API 失败` 或特定的上游中断长提示 | 仅在连续失败的第 1 次且本地没有输出或工具调用时提示重试。这里指中转返回的错误文字，实际传输仍须是 `openai-completions`。 |
@@ -104,11 +102,9 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 | OMP 收到 `Upstream request failed`，可带 `upstream_error · ` 前缀 | 已输出正文时保留正文，连续最多续跑 6 次。空回复和仅有思考的回复沿用 OMP 的重试次数。 |
 | OMP 收到 `Upstream stream ended prematurely; safe to retry (status 502)`，且宿主确认是临时 502 | 已有正文时保留正文并续跑，连续最多 6 次。空回复由 OMP 重试。普通 502 不触发这条规则。 |
 
-上述 OMP 中转错误和上游中断共用等待时间和连续失败计数。首次自动续跑前等待 3 秒，之后依次等待 5 秒、8 秒，再往后每次等待 10 秒。OMP 已等待的时间计入间隔。若有工具调用，OMP 要求每个调用都有配对结果。等待期间可按 Esc 取消，成功完成一个回合后重置间隔。
+两端都支持关闭 `retry.enabled` 或将 `retry.maxRetries` 设为 0 来停止重试。历史轮次回退使用单独的次数上限，不受正数 `retry.maxRetries` 或其他错误的 12 次提示上限限制。等待时间从 `retry.baseDelayMs` 开始，依次为基础间隔的 1、2、4、8 倍，之后维持 8 倍，单次最长 10 秒。等待期间按 Esc 取消，RPC 使用 `abort`。关闭自动压缩不影响这项重试。插件不会改写全局设置。
 
-两端沿用各自的重试开关、次数、退避和取消机制。关闭 `retry.enabled` 或把 `retry.maxRetries` 设为 0 会停止插件的重试提示。等待时可用当前 CLI 的取消操作，RPC 测试使用 `abort_retry`。压缩由 `compaction.enabled` 控制，OMP 还要求 `compaction.autoContinue` 开启。
-
-不同错误共用连续失败计数，成功推进后重置。每次运行最多补充 12 个重试提示。实际重试受宿主预算约束。例如宿主最多重试 3 次时，即使插件允许 6 次，宿主也可以在 3 次后停止。SDK、原生重试、模型回退和压缩方法切换由宿主独立管理，提示数不能用作 HTTP 请求总数。插件不改变全局重试上限。
+其他中转错误和上游中断共用连续失败计数，每次运行最多补充 12 个重试提示，实际次数受宿主预算约束。OMP 对需要分次等待的错误依次等待 3、5、8 秒，之后每次等待 10 秒，计入宿主已经等待的时间。原生重试可用 `abort_retry` 取消。压缩由 `compaction.enabled` 控制，OMP 还要求 `compaction.autoContinue` 开启。
 
 ### Pi 文件工具中断恢复
 
@@ -154,7 +150,7 @@ tsc --noEmit --target ES2023 --module NodeNext --moduleResolution NodeNext --str
 
 `vision` 与 `visionShort` 使用声明支持文本和图片的模拟模型，先读取临时文件，再返回 HTTP 400 的 100 轮上限。测试检查压缩记录、实际续跑请求、原任务与工具结果各出现一次、读取只执行一次。这些测试不验证真实中转的服务端行为、图片识别质量或所有工具操作的幂等性。
 
-运行 `node tests/recovery-cli.mjs omp regression regressionRepeat regressionSnap regressionStop regressionBudget regressionDisabled regressionCancel regressionProgress` 复测历史轮次回退。将 `omp` 换成 `pi` 可复测 Pi，跳过 OMP 专用的 `regressionSnap`。测试检查重试是否保留压缩后的消息和已有工具结果、连续拒绝时是否按上限停止、能否取消，以及两次报错之间成功读取文件后能否再次压缩续跑。
+运行 `node tests/recovery-cli.mjs omp regression regressionRepeat regressionLong regressionStop regressionBudget regressionDisabled regressionZero regressionCancel regressionNoCompact regressionProgress` 复测历史轮次回退。将 `omp` 换成 `pi` 可复测 Pi，跳过 OMP 专用的 `regressionLong`。测试缩短等待时间，检查重试时原消息和工具结果是否保持不变、是否未触发压缩、能否取消、关闭自动压缩后能否重试，以及连续拒绝时是否按上限停止。
 
 运行 `node tests/recovery-cli.mjs omp multi multiRepeat` 可复测两个子任务完成后主会话遇到 100 轮上限的场景。检查续跑保留两份结果且不重复执行工具，再次超限时停止。
 
