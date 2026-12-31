@@ -22,10 +22,11 @@ test('recognizes the explicit turn-limit format before applying scope', () => {
 test('compacts a history regression once, without requiring a numeric turn cap', () => {
   const errorMessage = `400 ${regression} (type=upstream_error code=upstream_400)\nraw-http-request=/tmp/request.json`;
   const msg = { ...failure, errorMessage, errorStatus: 400, errorId: 400, content: [] };
-  assert.equal(classify(target, model, msg, 'omp'), 'compact');
-  assert.equal(classify(target, model, { ...failure, errorMessage: `400 ${regression}` }, 'pi'), 'compact');
+  const hint = classify(target, model, msg, 'omp');
+  assert.equal(hint, 'regression');
+  assert.equal(classify(target, model, { ...failure, errorMessage: `400 ${regression}` }, 'pi'), hint);
   const piError = `400: ${JSON.stringify({code: 'upstream_400', message: regression, type: 'upstream_error'})}`;
-  assert.equal(classify(target, model, { ...failure, errorMessage: piError }), 'compact');
+  assert.equal(classify(target, model, { ...failure, errorMessage: piError }), hint);
   assert.equal(classify(target, model, { ...failure, errorMessage: piError.slice(0, -1) }), undefined);
   assert.equal(classify(target, model, { ...failure, errorMessage: piError.replace('upstream_400', 'upstream_503') }), undefined);
   for (const text of [regression.replace('session_turn_limit_exceeded', 'invalid_request_error'),
@@ -37,11 +38,21 @@ test('compacts a history regression once, without requiring a numeric turn cap',
   assert.equal(classify(target, model, { ...msg, errorStatus: 503 }, 'omp'), undefined);
   assert.equal(classify(target, model, { ...msg, errorId: 503 }, 'omp'), undefined);
   const budget = new RecoveryWindow();
-  assert.equal(budget.decide(classify(target, model, msg, 'omp')), 'compact');
+  assert.equal(budget.decide(hint), 'compact');
   assert.equal(budget.decide(classify(target, model, { ...failure, errorMessage: explicitLimit })), undefined);
   budget.progress();
-  assert.equal(budget.decide(classify(target, model, msg, 'omp')), 'compact');
-  assert.equal(budget.decide(classify(target, model, msg, 'omp')), undefined);
+  assert.equal(budget.decide(hint), 'compact');
+  assert.equal(budget.decide(hint), 'retry');
+  assert.equal(budget.decide(hint), 'retry');
+  assert.equal(budget.decide(hint), 'retry');
+  assert.equal(budget.decide(hint), undefined);
+  budget.progress();
+  assert.equal(budget.decide(hint, 0), 'compact');
+  assert.equal(budget.decide(hint, 0), undefined);
+  budget.progress();
+  assert.equal(budget.decide('compact'), 'compact');
+  assert.equal(budget.decide(hint, 1), 'retry');
+  assert.equal(budget.decide(hint, 1), undefined);
 });
 
 test('does not mistake rate limits, network errors, or incomplete messages for turn limits', () => {

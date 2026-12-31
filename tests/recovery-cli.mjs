@@ -107,7 +107,12 @@ const cases = {
   missing: { missing: true, expected: 1, stop: true },
   ordinary: { failures: 0, expected: 1 },
   regression: { limit: true, regression: true, tools: true, vision: true, expected: 3 },
-  regressionRepeat: { limit: true, regression: true, short: true, failures: 2, expected: 2, stop: true },
+  regressionRepeat: { limit: true, regression: true, short: true, failures: 2, expected: 3 },
+  regressionSnap: { omp: true, limit: true, regression: true, snap: true, vision: true, tools: true, failures: 3, expected: 5 },
+  regressionStop: { limit: true, regression: true, failures: 7, expected: 5, stop: true },
+  regressionBudget: { limit: true, regression: true, failures: 4, retries: 1, expected: 3, stop: true },
+  regressionDisabled: { limit: true, regression: true, failures: 2, disabled: true, expected: 2, stop: true },
+  regressionCancel: { limit: true, regression: true, failures: 2, cancel: true, expected: 2, stop: true },
   regressionProgress: { limit: true, regression: true, afterProgress: true, expected: 4 },
   long: { limit: true },
   short: { limit: true, short: true },
@@ -139,10 +144,9 @@ const cases = {
   multiRepeat: { omp: true, multi: true, limit: true, failures: 2, expected: 4, stop: true },
 };
 
-function history(file, cwd, model, provider, short, turns) {
+function history(file, cwd, model, provider, turns, padding) {
   const timestamp = new Date().toISOString();
   const rows = [{ type: 'session', version: 3, id: randomUUID(), cwd, timestamp }];
-  const padding = ' XYZ'.repeat(short ? 0 : 20000 / turns);
   for (let i = 1; i <= turns * 2; i++) {
     const message = { role: i % 2 ? 'user' : 'assistant', timestamp: 1700000000000 + i,
       content: [{ type: 'text', text: `past-${i} ` + padding }] };
@@ -166,6 +170,7 @@ async function run(cli, name, c) {
   let failures = 0, success = false, child, summaries = 0;
   const step = c.multi ? 2 : c.tools ? 1 : 0;
   const turns = c.regression ? 16 : 100;
+  const postCompact = c.regression && c.failures > 1;
   const output = join(home, 'generated.js');
   const starts = [], ends = [], failedWrites = [];
   const retryWrite = c.retryWrite === true;
@@ -220,7 +225,10 @@ async function run(cli, name, c) {
       c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1);
     if (main && (c.status || turnLimit)) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
-      if (c.regression) return res.end(JSON.stringify({ error: regression }));
+      if (c.regression) {
+        if (postCompact && messages.length > step + 1) failedAt = performance.now();
+        return res.end(JSON.stringify({ error: regression }));
+      }
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
         message: c.vision || c.multi ? limit100 : c.limit ? limit : c.error ?? site() } }));
     }
@@ -323,7 +331,8 @@ async function run(cli, name, c) {
     const file = join(sessions, 'example.jsonl');
     if (c.limit || (c.partialWrite && !omp)) {
       mkdirSync(sessions, { recursive: true });
-      history(file, home, model, provider, c.short || c.partialWrite, turns);
+      const padding = c.short || c.partialWrite ? '' : ' XYZ'.repeat((c.snap ? 40000 : 20000) / turns);
+      history(file, home, model, provider, turns, padding);
       if (!omp) args.push('--session-dir', sessions);
       args.push('--session', file);
     }
@@ -335,7 +344,7 @@ async function run(cli, name, c) {
       SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC,
       PATHEXT: process.env.PATHEXT, PI_NATIVES_DIR: join(process.env.USERPROFILE, '.omp', 'natives'), OMP_DAEMON_IDLE_GRACE_MS: '1',
     });
-    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced || postCompact ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
     const send = data => child.stdin.write(JSON.stringify(data) + '\n');
     let diagnostics = '';
     child.stderr.on('data', data => { diagnostics += data; });
@@ -395,8 +404,15 @@ async function run(cli, name, c) {
     }
     if (c.groupMissing) assert.match(errors[0], c.structuredCode ? /404 Model .*upstream_404 code=model_not_found/ : /404 model_not_found .*upstream_404/, info);
     if (c.error === badResponse.error) assert.equal(errors[0], c.error, info);
-    if (c.resume || c.paced || name === 'upstream' || (omp && name === 'h2')) {
-      assert.equal(gaps.length, messages.length - step - 1, info);
+    if (postCompact) {
+      const compacted = messages[step + 1];
+      if (c.snap) assert.match(JSON.stringify(compacted), /"image_url"/, info + ' expected Snapcompact archive');
+      for (const retried of messages.slice(step + 2)) assert.deepEqual(retried, compacted, info + ' changed compacted messages');
+      assert.ok(requestedModels.every(id => id === model.id), info + ' changed model');
+      assert.equal(count('auto_retry_start'), c.cancel ? 1 : messages.length - step - 2, info);
+    }
+    if (c.resume || c.paced || name === 'upstream' || (omp && (name === 'h2' || postCompact))) {
+      assert.equal(gaps.length, messages.length - step - (postCompact ? 2 : 1), info);
       for (const [i, ms] of gaps.entries()) {
         assert.ok(ms >= [3000,5000,8000,10000,10000,10000][i] - 40, `${info} early retry ${i + 1}: ${ms}`);
       }
