@@ -11,11 +11,35 @@ const failure = { role: 'assistant', model: model.id, provider: target.provider,
   stopReason: 'error', errorMessage: site, content: [{type: 'text', text: ' '}, {type: 'thinking'}] };
 
 const explicitLimit = 'session_turn_limit_exceeded · 当前会话模型已回复 100 轮，达到上限。请输入 /compact 压缩上下文后继续。This conversation has reached 100 model turns. Run /compact to continue with a summarized context.';
+const regression = 'session_turn_limit_exceeded · invalid_request_error · session history turn regression detected; history-rewriting proxies are not supported, please use /compact';
 
 test('recognizes the explicit turn-limit format before applying scope', () => {
   assert.equal(hasTurnLimitGuidance(explicitLimit), true);
   assert.equal(hasTurnLimitGuidance(`400: {"code":"upstream_400","message":"${explicitLimit}"}`), true);
   assert.equal(hasTurnLimitGuidance('session_turn_limit_exceeded: 当前会话达到 100 轮上限，请输入 /compact'), true);
+});
+
+test('compacts a history regression once, without requiring a numeric turn cap', () => {
+  const errorMessage = `400 ${regression} (type=upstream_error code=upstream_400)\nraw-http-request=/tmp/request.json`;
+  const msg = { ...failure, errorMessage, errorStatus: 400, errorId: 400, content: [] };
+  assert.equal(classify(target, model, msg, 'omp'), 'compact');
+  assert.equal(classify(target, model, { ...failure, errorMessage: `400 ${regression}` }, 'pi'), 'compact');
+  const piError = `400: ${JSON.stringify({code: 'upstream_400', message: regression, type: 'upstream_error'})}`;
+  assert.equal(classify(target, model, { ...failure, errorMessage: piError }), 'compact');
+  assert.equal(classify(target, model, { ...failure, errorMessage: piError.slice(0, -1) }), undefined);
+  assert.equal(classify(target, model, { ...failure, errorMessage: piError.replace('upstream_400', 'upstream_503') }), undefined);
+  for (const text of [regression.replace('session_turn_limit_exceeded', 'invalid_request_error'),
+    regression.replace('history-rewriting proxies are not supported, ', ''),
+    regression.replace('/compact', '/new'), 'session_turn_limit_exceeded · please use /compact',
+    errorMessage.replace('upstream_400', 'upstream_503')]) {
+    assert.equal(classify(target, model, { ...msg, errorMessage: text }, 'omp'), undefined);
+  }
+  assert.equal(classify(target, model, { ...msg, errorStatus: 503 }, 'omp'), undefined);
+  assert.equal(classify(target, model, { ...msg, errorId: 503 }, 'omp'), undefined);
+  const budget = new RecoveryWindow();
+  assert.equal(budget.decide(classify(target, model, msg, 'omp')), 'compact');
+  budget.progress();
+  assert.equal(budget.decide(classify(target, model, { ...failure, errorMessage: explicitLimit })), undefined);
 });
 
 test('does not mistake rate limits, network errors, or incomplete messages for turn limits', () => {
@@ -28,7 +52,7 @@ test('does not mistake rate limits, network errors, or incomplete messages for t
 });
 
 test('requires the exact provider, address, transport and current model for both actions', () => {
-  for (const errorMessage of [explicitLimit,site]) {
+  for (const errorMessage of [explicitLimit,regression,site]) {
     const msg = { ...failure, errorMessage };
     for (const override of [{provider:'alias'}, {baseUrl:target.baseUrl+'-other'},
       {baseUrl:target.baseUrl+'?a=1'}, {api:'openai-responses'}, {id:'other'}]) {
@@ -53,7 +77,7 @@ test('matches only the full temporary error with a UUID and no conflicting statu
 });
 
 test('classification alone cannot replay visible output, tool calls, images, unknown blocks or aborts', () => {
-  for (const errorMessage of [site,explicitLimit]) {
+  for (const errorMessage of [site,explicitLimit,regression]) {
     const msg = {...failure,errorMessage};
     for (const block of [{type:'text',text:'published'}, {type:'toolCall'}, {type:'image'}, {type:'unknown'}]) {
       assert.equal(classify(target,model,{...msg,content:[block]}), undefined);

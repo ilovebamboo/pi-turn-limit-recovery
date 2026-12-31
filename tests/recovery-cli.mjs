@@ -19,6 +19,8 @@ const complete = 'function freshDraft() { return { ready: true }; }';
 const writing = { pi: true, tools: true, visible: true, partialWrite: true };
 const site = () => `站点出错了，请稍后重试；多次出现请联系管理员。（请求ID：${randomUUID()}）`;
 const limit = 'session_turn_limit_exceeded · 当前会话模型已回复 105 轮，达到上限。请输入 /compact 压缩上下文后继续。';
+const regression = { type: 'upstream_error', code: 'upstream_400',
+  message: 'session_turn_limit_exceeded · invalid_request_error · session history turn regression detected; history-rewriting proxies are not supported, please use /compact' };
 const limit100 = 'session_turn_limit_exceeded · invalid_request_error · 当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new conversation.';
 const uncertain = 'Generation did not complete: the upstream response was interrupted. This site started transmitting a response, but it may contain only status information. No automatic retry was made after that to avoid duplicate output or tool execution. Check existing content and tool execution status before retrying. (request id: synthetic-request-000000000000000000000)';
 const upstream = { omp: true, error: 'Upstream request failed' };
@@ -104,6 +106,8 @@ const cases = {
   address: { address: true, expected: 1, stop: true },
   missing: { missing: true, expected: 1, stop: true },
   ordinary: { failures: 0, expected: 1 },
+  regression: { limit: true, regression: true, tools: true, vision: true, expected: 3 },
+  regressionRepeat: { limit: true, regression: true, short: true, failures: 2, expected: 2, stop: true },
   long: { limit: true },
   short: { limit: true, short: true },
   shortTools: { limit: true, short: true, tools: true, expected: 3 },
@@ -134,12 +138,13 @@ const cases = {
   multiRepeat: { omp: true, multi: true, limit: true, failures: 2, expected: 4, stop: true },
 };
 
-function history(file, cwd, model, provider, short) {
+function history(file, cwd, model, provider, short, turns) {
   const timestamp = new Date().toISOString();
   const rows = [{ type: 'session', version: 3, id: randomUUID(), cwd, timestamp }];
-  for (let i = 1; i <= 200; i++) {
+  const padding = ' XYZ'.repeat(short ? 0 : 20000 / turns);
+  for (let i = 1; i <= turns * 2; i++) {
     const message = { role: i % 2 ? 'user' : 'assistant', timestamp: 1700000000000 + i,
-      content: [{ type: 'text', text: `past-${i} ` + ' XYZ'.repeat(short ? 0 : 200) }] };
+      content: [{ type: 'text', text: `past-${i} ` + padding }] };
     if (!(i % 2)) Object.assign(message, { api: 'openai-completions', provider, model: model.id,
       stopReason: 'stop', usage: { input: 40, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 55,
         cost: { ...model.cost, total: 0 } } });
@@ -159,6 +164,7 @@ async function run(cli, name, c) {
   let failedAt, abortTimer;
   let failures = 0, success = false, child, summaries = 0;
   const step = c.multi ? 2 : c.tools ? 1 : 0;
+  const turns = c.regression ? 16 : 100;
   const output = join(home, 'generated.js');
   const starts = [], ends = [], failedWrites = [];
   const retryWrite = c.retryWrite === true;
@@ -211,6 +217,7 @@ async function run(cli, name, c) {
     }
     if (main && (c.status || (c.limit && messages.length > step && messages.length <= step + (c.failures ?? 1)))) {
       res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
+      if (c.regression) return res.end(JSON.stringify({ error: regression }));
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
         message: c.vision || c.multi ? limit100 : c.limit ? limit : c.error ?? site() } }));
     }
@@ -313,7 +320,7 @@ async function run(cli, name, c) {
     const file = join(sessions, 'example.jsonl');
     if (c.limit || (c.partialWrite && !omp)) {
       mkdirSync(sessions, { recursive: true });
-      history(file, home, model, provider, c.short || c.partialWrite);
+      history(file, home, model, provider, c.short || c.partialWrite, turns);
       if (!omp) args.push('--session-dir', sessions);
       args.push('--session', file);
     }
@@ -445,7 +452,7 @@ async function run(cli, name, c) {
       }
     }
     if (c.limit) {
-      assert.equal(messages[0].filter(m => m.role === 'assistant').length, 100, info + ' fixture not loaded');
+      assert.equal(messages[0].filter(m => m.role === 'assistant').length, turns, info + ' fixture not loaded');
       const checkpoints = readFileSync(file, 'utf8').trim().split('\n').map(row => JSON.parse(row))
         .filter(e => e.type === 'compaction');
       const skip = c.noCompact || c.alias || c.noContinue;
