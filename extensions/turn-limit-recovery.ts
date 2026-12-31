@@ -141,14 +141,16 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
   if (text === '请求 OpenAI Responses API 失败' || INTERRUPTED.test(text)) return 'probe';
 }
 
-// Host retries are the only scheduler. A changing error string does not buy a new
-// budget. A successful tool turn starts a new step, not a new compaction allowance.
+// A summary or a different error is not progress. Only a completed model turn starts a new step.
 export class RecoveryWindow {
   private consecutive = 0;
   private compacted = false;
   private hints = 0;
 
-  progress() { this.consecutive = 0; }
+  progress() {
+    this.consecutive = 0;
+    this.compacted = false;
+  }
 
   decide(action: RecoveryHint, limit = Infinity) {
     this.consecutive++;
@@ -264,7 +266,10 @@ export function installPi(pi: ExtensionAPI, target: Target) {
     pending = undefined;
     if (message.role === 'toolResult') blockReplay();
     if (message.role !== 'assistant' || !matchesTarget(target, ctx.model)) return;
-    if (message.stopReason !== 'error') { budget.progress(); return; }
+    if (message.stopReason !== 'error') {
+      if (message.stopReason === 'toolUse' || message.stopReason === 'stop') budget.progress();
+      return;
+    }
     if (turn.blocked || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
     let hint: RecoveryHint;
     if (turn.committed) {
@@ -448,7 +453,7 @@ async function forward(source: OmpStream, output: OmpStream, transform: (error: 
     output.forwardLocalWorkFrom(source);
     for await (const event of source) {
       committed ||= hasOutput(event);
-      if (event.type === 'done') onProgress();
+      if (event.type === 'done' && (event.reason === 'toolUse' || event.reason === 'stop')) onProgress();
       if (event.type === 'error' && event.reason === 'error' && event.error) {
         output.push({ ...event, error: transform(event.error, committed) });
       } else {
@@ -592,7 +597,7 @@ async function installOmp(omp: OmpAPI, target: Target) {
             return { ...error, errorMessage: `Service temporarily unavailable: ${error.errorMessage} (stream closed before a finish_reason was received)` };
           }
           if (!action) {
-            if (hint === 'compact') ctx.ui.notify('轮次超限，本次任务已尝试过自动压缩。', 'warning');
+            if (hint === 'compact') ctx.ui.notify('自动压缩后仍收到轮次错误，期间模型未成功推进。已停止自动续跑。', 'warning');
             return error;
           }
           if (action === 'compact') {

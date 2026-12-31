@@ -4,7 +4,9 @@
 
 本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。仓库包含 `package.json`，其中同时声明了 Pi 的 `pi.extensions` 和 OMP 的 `omp.extensions`。两端可以分别使用各自的原生 Git 插件管理命令。没有有效白名单时插件不会启用。
 
-**1.2.2 支持 Pi 和 OMP 的历史轮次回退错误。** 收到带有 `session history turn regression detected` 和 `please use /compact` 的完整轮次错误时，自动压缩后续跑一次。普通 HTTP 400 不触发。
+**1.2.3 允许长任务在取得新进展后再次自动压缩。** 压缩后模型成功返回工具调用或正常回答，再遇到轮次错误时可以再次恢复。若模型连续报错，插件只触发一次压缩，不循环重试。
+
+**1.2.2 支持 Pi 和 OMP 的历史轮次回退错误。** 收到带有 `session history turn regression detected` 和 `please use /compact` 的完整轮次错误时，自动压缩后续跑。普通 HTTP 400 不触发。
 
 **1.2.1 在 OMP 中自动重试特定的混合供应商暂停提示。** 保留原模型不变，按 3、5、8 秒间隔最多重试 3 次，让中转重新路由。仅匹配当前模型的完整中英错误和 HTTP 400；普通 400、鉴权错误及其他状态不会触发。
 
@@ -88,8 +90,8 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 
 | 错误类型 | 插件的处理 |
 | --- | --- |
-| `session_turn_limit_exceeded` 同时带数字轮次上限和 `/compact` 指引 | 最多提示一次压缩恢复。数字可以变化。再次超限时不循环压缩。 |
-| `session_turn_limit_exceeded` 提示 `session history turn regression detected; history-rewriting proxies are not supported, please use /compact` | 无需数字上限。先压缩，再自动续跑。与数字轮次上限共用每次任务一次的压缩机会，避免重复发送被拒绝的历史。 |
+| `session_turn_limit_exceeded` 同时带数字轮次上限和 `/compact` 指引 | 数字可以变化。连续失败期间最多触发一次压缩恢复。 |
+| `session_turn_limit_exceeded` 提示 `session history turn regression detected; history-rewriting proxies are not supported, please use /compact` | 无需数字上限。先压缩，再自动续跑。与数字轮次上限共用同一次压缩机会，模型成功推进后恢复。 |
 | 完整的“站点出错了”提示和请求 UUID、明确允许重试的提前断流、特定网关错误 | 连续失败的前 3 次可提示重试。保留原文和请求 ID。 |
 | 指定的账号并发已满、无可用账号等提示 | 连续失败的前 6 次可提示重试。已由 CLI 识别的普通 HTTP 503 仍按原生规则处理。 |
 | `请求 OpenAI Responses API 失败` 或特定的上游中断长提示 | 仅在连续失败的第 1 次且本地没有输出或工具调用时提示重试。这里指中转返回的错误文字，实际传输仍须是 `openai-completions`。 |
@@ -123,7 +125,7 @@ OMP 使用独立的工具执行和结果配对机制。插件在转发流时还�
 
 - Pi 在 `message_end` 返回替换的失败消息。原生压缩已经开始时，插件不干预其结果。短历史只有在 Pi 已省略这次失败响应、没有开始原生压缩且当前任务可以继续时，才通过 `agent_before_settle` 生成备用摘要。超时为 120 秒。优先保留最近用户任务，单个长工具循环可能只能保留最近一组调用与结果。
 - OMP 的 `message_end` 是通知事件。插件在主会话通过 `registerProvider` 委托内置适配器，转发流式事件，并在宿主决定如何恢复前调整终止错误。只处理有工具数组、会话 ID 匹配且非预热的请求。启动时目标提供商下所有模型都必须符合范围。已检测到其他扩展注册该提供商，或无法确认注册状态时跳过。它无法阻止后加载的其他扩展再次注册。避免多份扩展同时接管同一提供商。
-- 普通子任务启动时，OMP 可能清理主会话的提供商注册。插件只在目标仍符合白名单且没有其他扩展接管时恢复注册，不重置本次任务的压缩和重试次数。遇到待处理消息、自动压缩或续跑未开启、本次任务已尝试压缩时，会提示跳过自动压缩的原因。
+- 普通子任务启动时，OMP 可能清理主会话的提供商注册。插件只在目标仍符合白名单且没有其他扩展接管时恢复注册，重新注册不会重置压缩和重试次数。遇到待处理消息、自动压缩或续跑未开启、压缩后模型仍未成功推进时，会提示跳过自动压缩的原因。
 - OMP 短历史在原策略找不到切分点时，插件用宿主分词器预览保留约 75% 消息 token 的方案。如果仍找不到切分点，再将保留量减半预览一次。只有最近用户任务仍在保留范围、确实有可摘要历史且没有现成运行时覆盖时，才临时调整 `compaction.keepRecentTokens`。进入 `context-full` 时恢复，另有运行结束、会话切换和超时清理。不会写入全局设置文件。若当前会话使用实验性上下文管理或缺少相应接口，沿用宿主行为。
 - 原始错误可能在终端短暂显示。判断恢复是否成功要看后续请求和任务结果。OMP 可能尝试多种压缩方法，一次恢复可以有多个开始事件。摘要失败、没有安全切分点或中转继续拒绝时，任务可能停止。
 - 压缩会改变模型可见的历史，摘要可能遗漏原始要求。生成摘要及重试可能增加费用。插件无法重置服务端独立维护的配额，也无法保证模型永远不会自行重复操作。宿主原本就会执行的重试仍可能发生。
@@ -150,7 +152,7 @@ tsc --noEmit --target ES2023 --module NodeNext --moduleResolution NodeNext --str
 
 `vision` 与 `visionShort` 使用声明支持文本和图片的模拟模型，先读取临时文件，再返回 HTTP 400 的 100 轮上限。测试检查压缩记录、实际续跑请求、原任务与工具结果各出现一次、读取只执行一次。这些测试不验证真实中转的服务端行为、图片识别质量或所有工具操作的幂等性。
 
-运行 `node tests/recovery-cli.mjs omp regression regressionRepeat` 复测历史轮次回退。将 `omp` 换成 `pi` 可复测 Pi。测试检查压缩后续跑时保留已有工具结果，以及再次收到相同错误时停止。
+运行 `node tests/recovery-cli.mjs omp regression regressionRepeat regressionProgress` 复测历史轮次回退。将 `omp` 换成 `pi` 可复测 Pi。测试检查是否保留已有工具结果、连续报错时是否停止，以及两次报错之间成功读取文件后能否再次压缩续跑。
 
 运行 `node tests/recovery-cli.mjs omp multi multiRepeat` 可复测两个子任务完成后主会话遇到 100 轮上限的场景。检查续跑保留两份结果且不重复执行工具，再次超限时停止。
 
