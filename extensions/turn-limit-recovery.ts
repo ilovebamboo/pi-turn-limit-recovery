@@ -70,7 +70,9 @@ const GATEWAY = /^(?:HTTP )?(52[01245]|530)(?:[ :]+Upstream returned status \1(?
 const RESUME_DELAYS = [3000, 5000, 8000, 10000, 10000, 10000];
 const RESUME_PROMPT = 'Continue from the interrupted response. Keep completed work and do not repeat text or actions already delivered.';
 const MAX_HINTS = { probe: 1, retry: 3, relay: 3, capacity: 6, resume: RESUME_DELAYS.length } as const;
-type RecoveryHint = keyof typeof MAX_HINTS | 'compact' | 'regression' | undefined;
+const DIRECT_REASONS = { regression: '历史轮次回退', group: '上游账号组暂无支持当前模型的账号（404）' };
+type DirectRetry = keyof typeof DIRECT_REASONS;
+type RecoveryHint = keyof typeof MAX_HINTS | 'compact' | DirectRetry | undefined;
 type Host = 'pi' | 'omp';
 
 export function classify(target: Target, model: Model | undefined, message: Failure, host: Host = 'pi') {
@@ -88,6 +90,29 @@ function isTransientUpstream(message: Failure, text: string) {
   return message.errorStatus === 502
     ? message.errorId === OMP_TRANSIENT && text === `${PREMATURE} (status 502)`
     : message.errorStatus === undefined && UPSTREAM_FAILED.test(text);
+}
+
+function isGroupRejection(text: string, model: string, host: Host): boolean {
+  const detail = `Model "${model}" is not supported by any configured account in this group`;
+  const notice = `model_not_found · ${detail}`;
+  if (host === 'omp') {
+    return text === `404 ${notice} (type=upstream_error code=upstream_404)` ||
+      text === `404 ${notice} (type=upstream_error param=upstream_404)` ||
+      text === `404 ${detail} (type=upstream_error param=upstream_404 code=model_not_found)`;
+  }
+  if (!text.startsWith('404: {')) return false;
+  try {
+    const error: unknown = JSON.parse(text.slice(5));
+    if (typeof error !== 'object' || !error || !('type' in error) || error.type !== 'upstream_error' ||
+        !('message' in error)) return false;
+    const code = 'code' in error ? error.code : undefined;
+    const param = 'param' in error ? error.param : undefined;
+    if (param === 'upstream_404' && code === 'model_not_found') return error.message === detail;
+    return error.message === notice && ((code === 'upstream_404' && param == null) ||
+      (param === 'upstream_404' && code == null));
+  } catch {
+    return false;
+  }
 }
 
 function classifyError(target: Target, model: Model | undefined, message: Failure, host: Host, committed = false): RecoveryHint {
@@ -114,15 +139,14 @@ function classifyError(target: Target, model: Model | undefined, message: Failur
     }
     return visible || (http2 && tool) ? 'resume' : undefined;
   }
-  // This mixed relay can reject one upstream account while another can serve
-  // the same model. Never act on its suggested replacement model.
-  // A missing endpoint, an unknown model or any conflicting status stays terminal.
+  if (text.startsWith('404') && message.rawStopReason == null) {
+    const matchesStatus = host === 'omp' ? status === 404 && message.errorId === 404 :
+      (status === undefined || status === 404) && (!message.errorId || message.errorId === 404);
+    if (matchesStatus && isGroupRejection(text, model.id, host)) return 'group';
+    return;
+  }
   if (host === 'omp' && message.rawStopReason == null) {
     if (status === 400 && message.errorId === 400 && MODEL_PAUSED.exec(text)?.[1] === model.id) return 'relay';
-    if (status === 404 && message.errorId === 404) {
-      const detail = `Model "${model.id}" is not supported by any configured account in this group (type=upstream_error param=upstream_404`;
-      if (text === `404 model_not_found · ${detail})` || text === `404 ${detail} code=model_not_found)`) return 'relay';
-    }
     if (status === undefined && !message.errorId && text === 'bad_response_status_code · openai_error') return 'relay';
   }
   if ((status === undefined || status === 400) && (!message.errorId || message.errorId === 400) &&
@@ -151,25 +175,23 @@ export class RecoveryWindow {
   private consecutive = 0;
   private compacted = false;
   private hints = 0;
-  private regressionLimit = 0;
-  private regressions = 0;
+  private readonly direct: Partial<Record<DirectRetry, { attempt: number; limit: number }>> = {};
 
   constructor(private readonly random = Math.random) {}
 
   progress() {
     this.consecutive = 0;
     this.compacted = false;
-    this.regressionLimit = 0;
-    this.regressions = 0;
+    this.direct.regression = this.direct.group = undefined;
   }
 
-  nextRegression() {
-    this.regressionLimit ||= 20 + Math.floor(this.random() * 31);
-    if (this.regressions >= this.regressionLimit) return;
-    return { attempt: ++this.regressions, limit: this.regressionLimit };
+  nextDirect(reason: DirectRetry) {
+    const retry = this.direct[reason] ??= { attempt: 0, limit: 20 + Math.floor(this.random() * 31) };
+    if (retry.attempt >= retry.limit) return;
+    return { attempt: ++retry.attempt, limit: retry.limit };
   }
 
-  decide(action: Exclude<RecoveryHint, 'regression'>, limit = Infinity) {
+  decide(action: Exclude<RecoveryHint, DirectRetry>, limit = Infinity) {
     if (action === 'compact') {
       if (this.compacted) return;
       this.compacted = true;
@@ -182,15 +204,16 @@ export class RecoveryWindow {
   }
 }
 
-async function waitForRegression(budget: RecoveryWindow, baseDelayMs: number, signal: AbortSignal | undefined,
+async function waitForDirectRetry(reason: DirectRetry, budget: RecoveryWindow, baseDelayMs: number, signal: AbortSignal | undefined,
     ui: { notify(message: string, level: 'warning'): void }) {
-  const retry = budget.nextRegression();
+  const retry = budget.nextDirect(reason);
+  const label = DIRECT_REASONS[reason];
   if (!retry) {
-    ui.notify('上游仍报告历史轮次回退，已达到本轮重试上限。未压缩上下文。', 'warning');
+    ui.notify(`${label}，已达到本轮重试上限。未压缩上下文。`, 'warning');
     return false;
   }
   const delay = Math.min(10000, Math.max(1, baseDelayMs) * (2 ** Math.min(3, retry.attempt - 1)));
-  ui.notify(`历史轮次回退，保留原上下文，${Math.ceil(delay / 1000)} 秒后重试 ${retry.attempt}/${retry.limit}。按 Esc 取消。`, 'warning');
+  ui.notify(`${label}，保留原上下文，${Math.ceil(delay / 1000)} 秒后重试 ${retry.attempt}/${retry.limit}。按 Esc 取消。`, 'warning');
   try {
     await wait(delay, undefined, { signal });
     return !signal?.aborted;
@@ -279,7 +302,7 @@ class PiTurn {
 export function installPi(pi: ExtensionAPI, target: Target) {
   let budget = new RecoveryWindow();
   let turn = new PiTurn();
-  let pending: { model: string; timestamp: number; kind: 'compact' | 'regression' } | undefined;
+  let pending: { model: string; timestamp: number; kind: 'compact' | DirectRetry } | undefined;
   pi.on('agent_settled', () => { budget = new RecoveryWindow(); pending = undefined; turn = new PiTurn(); });
   pi.on('turn_start', () => { turn = new PiTurn(); });
   pi.on('message_start', ({ message }) => {
@@ -316,12 +339,12 @@ export function installPi(pi: ExtensionAPI, target: Target) {
     }
     if (!hint) return;
     const { retry, compaction } = pi.getSettings();
-    if (hint === 'regression') {
+    if (hint === 'regression' || hint === 'group') {
       if (retry?.enabled === false || retry?.maxRetries === 0) return;
       const window = budget;
-      return waitForRegression(window, retry?.baseDelayMs ?? 2000, ctx.signal, ctx.ui).then(ready => {
+      return waitForDirectRetry(hint, window, retry?.baseDelayMs ?? 2000, ctx.signal, ctx.ui).then(ready => {
         if (ready && budget === window && !ctx.hasPendingMessages()) {
-          pending = { kind: 'regression', model: message.model, timestamp: message.timestamp };
+          pending = { kind: hint, model: message.model, timestamp: message.timestamp };
         }
       });
     }
@@ -342,11 +365,11 @@ export function installPi(pi: ExtensionAPI, target: Target) {
         !matchesTarget(target, model) || failure.model !== model.id || ctx.signal?.aborted || ctx.hasPendingMessages()) return;
     const entries = event.context.contextEntries;
     const tail = entries.at(-1)?.sourceEntry;
-    if (failure.kind === 'regression') {
+    if (failure.kind !== 'compact') {
       // Omit only this failed assistant reply, just as Pi does for its native retries.
       const { retry } = pi.getSettings();
       if (retry?.enabled === false || retry?.maxRetries === 0 || tail?.type !== 'message' || tail.message.role !== 'assistant' ||
-          tail.message.timestamp !== failure.timestamp || classify(target, model, tail.message) !== 'regression') return;
+          tail.message.timestamp !== failure.timestamp || classify(target, model, tail.message) !== failure.kind) return;
       return { entries: [{ type: 'context_edit' as const, targetId: tail.id, replacement: null }], continue: true };
     }
     // Pi may omit the overflow reply but find no cut point in a short history.
@@ -493,8 +516,8 @@ async function shortHistorySupport(omp: OmpAPI) {
   };
 }
 
-async function forward(source: OmpStream, output: OmpStream, transform: (error: Failure, committed: boolean) => Failure | 'regression',
-    retry: () => Promise<OmpStream | undefined>, onProgress: () => void) {
+async function forward(source: OmpStream, output: OmpStream, transform: (error: Failure, committed: boolean) => Failure | DirectRetry,
+    retry: (reason: DirectRetry) => Promise<OmpStream | undefined>, onProgress: () => void) {
   let committed = false;
   let started = false;
   try {
@@ -506,14 +529,14 @@ async function forward(source: OmpStream, output: OmpStream, transform: (error: 
         if (event.type === 'error' && event.reason === 'error' && event.error) {
           const error = transform(event.error, committed);
           // Only a pre-stream rejection can be retried without duplicating events.
-          if (error === 'regression' && !started) {
-            const next = await retry();
+          if (typeof error === 'string' && !started) {
+            const next = await retry(error);
             if (next) {
               source = next;
               continue attempts;
             }
           }
-          output.push(error === 'regression' ? event : { ...event, error });
+          output.push(typeof error === 'string' ? event : { ...event, error });
         } else {
           started = true;
           output.push(event);
@@ -639,14 +662,14 @@ async function installOmp(omp: OmpAPI, target: Target) {
           if (committed && !hint && !nativeRetry) return error;
           const limit = setting('retry.enabled') ? Number(setting('retry.maxRetries')) : 0;
           if (hint !== 'compact' && !limit) return error;
-          if (hint === 'regression') return hint;
+          if (hint === 'regression' || hint === 'group') return hint;
           const paced = hint === 'resume' || hint === 'relay';
           const action = window.decide(hint, paced ? limit : Infinity);
           if (nativeRetry || (action === 'retry' && paced)) {
             const delay = RESUME_DELAYS[Math.min(streak++, RESUME_DELAYS.length - 1)];
             pending = { session, model: model.id, after: performance.now() + delay };
             if (nativeRetry) return error;
-            // OMP treats these HTTP 400/404 relay errors as terminal even with a
+            // OMP treats these relay errors as terminal even with a
             // textual retry prefix. Preserve the status, model and diagnostic.
             if (hint === 'relay') return { ...error, errorId: OMP_TRANSIENT };
             if (!committed) return normalized(error, 'retry');
@@ -666,8 +689,8 @@ async function installOmp(omp: OmpAPI, target: Target) {
             try { prepareShort?.(ctx, current, context.messages); } catch { /* Leave the native policy intact. */ }
           }
           return normalized(error, action);
-        }, async () => {
-          if (!await waitForRegression(window, Number(setting('retry.baseDelayMs') ?? 2000), options.signal, ctx.ui)) return;
+        }, async reason => {
+          if (!await waitForDirectRetry(reason, window, Number(setting('retry.baseDelayMs') ?? 2000), options.signal, ctx.ui)) return;
           const current = ctx.models.current();
           if (window !== budget || options.signal?.aborted || ctx.sessionManager.getSessionId() !== session ||
               !matchesTarget(target, current) || current.id !== model.id || ctx.hasPendingMessages() ||

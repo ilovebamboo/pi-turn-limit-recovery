@@ -4,6 +4,8 @@
 
 本包在 Pi 1.6.1 和 OMP 19.6.1 上做过隔离测试。仓库包含 `package.json`，其中同时声明了 Pi 的 `pi.extensions` 和 OMP 的 `omp.extensions`。两端可以分别使用各自的原生 Git 插件管理命令。没有有效白名单时插件不会启用。
 
+**1.2.6 为 Pi 和 OMP 增加账号分组 404 的直接重试。** 当中转明确报告当前分组没有账号支持所选模型时，插件保留原模型和上下文，随机选定 20 到 50 次重试上限，不含初次请求。等待时显示次数，按 Esc 可取消。普通 404 不重试。此规则不会切换模型、触发压缩或自动恢复安装前已停止的任务。
+
 **1.2.5 将历史轮次回退改为直接重试。** 即使提示中包含 `please use /compact`，Pi 和 OMP 也保留原上下文和原模型。首次报错时随机选定 20 到 50 次重试上限，不含初次请求。每次等待时显示进度，按 Esc 可取消。模型成功返回工具调用或正常回答后，下一段失败重新抽取上限。持续拒绝会增加请求次数和潜在费用，达到上限后停止，不转入压缩。宿主按上下文容量触发的压缩仍由宿主设置控制。
 
 **1.2.3 允许长任务在取得新进展后再次自动压缩。** 压缩后模型成功返回工具调用或正常回答，再遇到轮次错误时可以再次恢复。若模型连续报错，插件只触发一次压缩。
@@ -96,13 +98,14 @@ cp -n extensions/turn-limit-recovery.ts "$HOME/.omp/agent/extensions/"
 | 指定的账号并发已满、无可用账号等提示 | 连续失败的前 6 次可提示重试。已由 CLI 识别的普通 HTTP 503 仍按原生规则处理。 |
 | `请求 OpenAI Responses API 失败` 或特定的上游中断长提示 | 仅在连续失败的第 1 次且本地没有输出或工具调用时提示重试。这里指中转返回的错误文字，实际传输仍须是 `openai-completions`。 |
 | 缺少 `finish_reason`、部分 52x 或 530 网关报错 | 按宿主补充已知格式。Pi 已能重试的完整 HTTP/2 断流和 524 提示由 Pi 处理。 |
-| OMP 收到完整的 `404 model_not_found`，提示当前账号组没有支持所选模型的账号，或收到无状态码的 `bad_response_status_code · openai_error` | 本次回复没有正文或工具调用时，按 3、5、8 秒间隔最多重试 3 次。保留原模型和错误信息。普通 404 和其他模型的错误不触发。 |
+| `404 model_not_found`，包含当前模型名和完整的 `is not supported by any configured account in this group`，并标明 `upstream_404` | Pi 和 OMP 直接重试 20 到 50 次。支持中转通过 `code` 或 `param` 标明上游状态。其他模型、未知接口和不完整的错误不触发。 |
+| OMP 收到无状态码的 `bad_response_status_code · openai_error` | 本次回复没有正文或工具调用时，按 3、5、8 秒间隔最多重试 3 次。保留原模型和错误信息。 |
 | OMP 收到 HTTP 400 和当前模型“暂停供应 / is paused until further notice”的完整中英提示，包含 `upstream_400` | 适用于白名单内的混合供应商中转。本次回复无正文或工具调用时，保留原模型，按 3、5、8 秒间隔最多重试 3 次，让中转重新路由。不切换提示中的替代模型；普通 400、其他模型的提示和冲突状态不会触发。 |
 | OMP 收到 `Upstream HTTP/2 stream failed`，可带 `upstream_http2_stream_error · ` 前缀 | 自动重试或保留已输出的正文续跑，连续最多 6 次。只有错误码时跳过。 |
 | OMP 收到 `Upstream request failed`，可带 `upstream_error · ` 前缀 | 已输出正文时保留正文，连续最多续跑 6 次。空回复和仅有思考的回复沿用 OMP 的重试次数。 |
 | OMP 收到 `Upstream stream ended prematurely; safe to retry (status 502)`，且宿主确认是临时 502 | 已有正文时保留正文并续跑，连续最多 6 次。空回复由 OMP 重试。普通 502 不触发这条规则。 |
 
-两端都支持关闭 `retry.enabled` 或将 `retry.maxRetries` 设为 0 来停止重试。历史轮次回退使用单独的次数上限，不受正数 `retry.maxRetries` 或其他错误的 12 次提示上限限制。等待时间从 `retry.baseDelayMs` 开始，依次为基础间隔的 1、2、4、8 倍，之后维持 8 倍，单次最长 10 秒。等待期间按 Esc 取消，RPC 使用 `abort`。关闭自动压缩不影响这项重试。插件不会改写全局设置。
+两端都支持关闭 `retry.enabled` 或将 `retry.maxRetries` 设为 0 来停止重试。账号分组 404 和历史轮次回退分别计数，不受正数 `retry.maxRetries` 或其他错误的 12 次提示上限限制。错误交替出现时不重置，模型成功返回工具调用或正常回答后才重置。等待时间从 `retry.baseDelayMs` 开始，依次为基础间隔的 1、2、4、8 倍，之后维持 8 倍，单次最长 10 秒。等待期间按 Esc 取消，RPC 使用 `abort`。关闭自动压缩不影响这两项重试。插件不会改写全局设置。
 
 其他中转错误和上游中断共用连续失败计数，每次运行最多补充 12 个重试提示，实际次数受宿主预算约束。OMP 对需要分次等待的错误依次等待 3、5、8 秒，之后每次等待 10 秒，计入宿主已经等待的时间。原生重试可用 `abort_retry` 取消。压缩由 `compaction.enabled` 控制，OMP 还要求 `compaction.autoContinue` 开启。
 
@@ -151,6 +154,8 @@ tsc --noEmit --target ES2023 --module NodeNext --moduleResolution NodeNext --str
 `vision` 与 `visionShort` 使用声明支持文本和图片的模拟模型，先读取临时文件，再返回 HTTP 400 的 100 轮上限。测试检查压缩记录、实际续跑请求、原任务与工具结果各出现一次、读取只执行一次。这些测试不验证真实中转的服务端行为、图片识别质量或所有工具操作的幂等性。
 
 运行 `node tests/recovery-cli.mjs omp regression regressionRepeat regressionLong regressionStop regressionBudget regressionDisabled regressionZero regressionCancel regressionNoCompact regressionProgress` 复测历史轮次回退。将 `omp` 换成 `pi` 可复测 Pi，跳过 OMP 专用的 `regressionLong`。测试缩短等待时间，检查重试时原消息和工具结果是否保持不变、是否未触发压缩、能否取消、关闭自动压缩后能否重试，以及连续拒绝时是否按上限停止。
+
+运行 `node tests/recovery-cli.mjs omp groupMissing groupParam groupStructured groupTools groupProgress groupBudget groupStop groupCancel groupDisabled groupZero groupMismatch groupAddress ordinary404` 复测账号分组 404。将 `omp` 换成 `pi` 可复测 Pi。`groupBudget` 模拟连续 20 次拒绝后成功，`groupStop` 检查持续拒绝时能否按上限停止。
 
 运行 `node tests/recovery-cli.mjs omp multi multiRepeat` 可复测两个子任务完成后主会话遇到 100 轮上限的场景。检查续跑保留两份结果且不重复执行工具，再次超限时停止。
 
