@@ -40,9 +40,9 @@ test('retries history regressions without using the numeric turn compaction allo
   assert.equal(hasTurnLimitGuidance(errorMessage), false);
   assert.equal(hasTurnLimitGuidance(piError), false);
   const budget = new RecoveryWindow();
-  assert.equal(budget.nextRegression()?.attempt, 1);
+  assert.equal(budget.nextDirect('regression')?.attempt, 1);
   assert.equal(budget.decide('compact'), 'compact');
-  assert.equal(budget.nextRegression()?.attempt, 2);
+  assert.equal(budget.nextDirect('regression')?.attempt, 2);
   assert.equal(budget.decide('compact'), undefined);
 });
 
@@ -51,10 +51,10 @@ test('draws one inclusive history retry limit per step, separate from ordinary r
   const budget = new RecoveryWindow(() => draws.shift() ?? assert.fail('redrew a spent retry limit'));
   for (const limit of [20, 35, 50]) {
     for (let attempt = 1; attempt <= limit; attempt++) {
-      assert.deepEqual(budget.nextRegression(), {attempt, limit});
+      assert.deepEqual(budget.nextDirect('regression'), {attempt, limit});
     }
-    assert.equal(budget.nextRegression(), undefined);
-    assert.equal(budget.nextRegression(), undefined);
+    assert.equal(budget.nextDirect('regression'), undefined);
+    assert.equal(budget.nextDirect('regression'), undefined);
     assert.equal(budget.decide('probe'), 'retry');
     budget.progress();
   }
@@ -161,12 +161,13 @@ test('consecutive failures share a budget, even when the relay changes IDs or re
 });
 
 test('OMP retries only empty relay errors for the current model with matching status and no conflicting evidence', () => {
-  const missing = `404 model_not_found · Model "${model.id}" is not supported by any configured account in this group (type=upstream_error param=upstream_404)`;
-  for (const msg of [
-    {...failure, errorMessage: missing, errorStatus: 404, errorId: 404},
-    {...failure, errorMessage: 'bad_response_status_code · openai_error', errorId: 0},
-  ]) {
-    assert.equal(classify(target, model, {...msg, content: []}, 'omp'), 'relay');
+  const missing = `404 model_not_found · Model "${model.id}" is not supported by any configured account in this group (type=upstream_error code=upstream_404)`;
+  for (const [msg, hint] of [
+    [{...failure, errorMessage: missing, errorStatus: 404, errorId: 404}, 'group'],
+    [{...failure, errorMessage: missing.replace('code=', 'param='), errorStatus: 404, errorId: 404}, 'group'],
+    [{...failure, errorMessage: 'bad_response_status_code · openai_error', errorId: 0}, 'relay'],
+  ] as const) {
+    assert.equal(classify(target, model, {...msg, content: []}, 'omp'), hint);
     assert.equal(classify(target, model, msg), undefined);
     for (const override of [{errorStatus: 401}, {errorId: 403}, {errorStatus: 429}, {rawStopReason: 'stop'},
       {errorClassificationMessage: 'quota exceeded'}, {stopReason: 'aborted'}, {content: [{type: 'toolCall'}]},
@@ -182,6 +183,35 @@ test('OMP retries only empty relay errors for the current model with matching st
   assert.equal(budget.decide('relay'), undefined);
 });
 
+test('requires the complete Pi group rejection for the active model and matching upstream status', () => {
+  const error = {type: 'upstream_error', code: 'upstream_404',
+    message: `model_not_found · Model "${model.id}" is not supported by any configured account in this group`};
+  const msg = {...failure, errorMessage: `404: ${JSON.stringify(error)}`};
+  assert.equal(classify(target, model, msg), 'group');
+  for (const text of [msg.errorMessage.slice(0, -1), msg.errorMessage.replace('upstream_404', 'upstream_403'),
+    msg.errorMessage.replace(model.id, 'other'), msg.errorMessage.replace('404:', '400:'),
+    msg.errorMessage.replace('upstream_error', 'invalid_request_error'), msg.errorMessage.replace('model_not_found · ', '')]) {
+    assert.equal(classify(target, model, {...msg, errorMessage: text}), undefined);
+  }
+  assert.equal(classify(target, model, {...msg, errorStatus: 503}), undefined);
+  assert.equal(classify(target, model, {...msg, errorId: 400}), undefined);
+});
+
+test('group retries and history retries have independent bounds until the model makes progress', () => {
+  const draws = [0, 0.5, 1 - Number.EPSILON];
+  const budget = new RecoveryWindow(() => draws.shift() ?? assert.fail('redrew a spent retry limit'));
+  for (let attempt = 1; attempt <= 20; attempt++) {
+    assert.deepEqual(budget.nextDirect('group'), {attempt, limit: 20});
+  }
+  assert.equal(budget.nextDirect('group'), undefined);
+  assert.deepEqual(budget.nextDirect('regression'), {attempt: 1, limit: 35});
+  assert.equal(budget.nextDirect('group'), undefined);
+  budget.progress();
+  for (let attempt = 1; attempt <= 50; attempt++) {
+    assert.deepEqual(budget.nextDirect('group'), {attempt, limit: 50});
+  }
+  assert.equal(budget.nextDirect('group'), undefined);
+});
 test('OMP retries a complete mixed-relay pause notice only for the current model', () => {
   const paused = `400 invalid_request_error · ${model.id} 暂停供应，恢复时间另行通知，请先切换到 fallback-model 继续使用（Codex 输入 /model）。 ${model.id} is paused until further notice; please switch to fallback-model. (type=upstream_error param=upstream_400)`;
   const msg = { ...failure, content: [], errorMessage: paused, errorId: 400, errorStatus: 400 };

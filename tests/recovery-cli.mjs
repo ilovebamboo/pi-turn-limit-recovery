@@ -30,7 +30,7 @@ const prematureText = { ...premature502, visible: true, resume: true };
 const http2 = { omp: true, paced: true, error: 'Upstream HTTP/2 stream failed' };
 const http2Text = { ...http2, error: 'upstream_http2_stream_error · Upstream HTTP/2 stream failed', visible: true, resume: true };
 const badResponse = { omp: true, paced: true, error: 'bad_response_status_code · openai_error' };
-const groupMissing = { omp: true, paced: true, groupMissing: true };
+const groupMissing = { groupMissing: true };
 const paused = { omp: true, paced: true, paused: true };
 const cases = {
   site: {},
@@ -47,10 +47,18 @@ const cases = {
   pausedAlias: { ...paused, alias: true, expected: 1, stop: true },
   ordinary400: { omp: true, status: 400, error: 'unsupported argument', expected: 1, stop: true },
   groupMissing,
-  groupBudget: { ...groupMissing, structuredCode: true, retries: 1, failures: 2, expected: 2, stop: true },
+  groupBudget: { ...groupMissing, short: true, retries: 1, failures: 20, expected: 21 },
+  groupStop: { ...groupMissing, short: true, failures: 51, stop: true },
+  groupParam: { ...groupMissing, param: true },
+  groupStructured: { ...groupMissing, structuredCode: true },
+  groupTools: { ...groupMissing, tools: true, expected: 3 },
+  groupProgress: { ...groupMissing, afterProgress: true, expected: 4 },
+  groupZero: { ...groupMissing, retries: 0, expected: 1, stop: true },
+  groupAddress: { ...groupMissing, address: true, expected: 1, stop: true },
+  ordinary404: { status: 404, error: 'model_not_found · Model not found', expected: 1, stop: true },
   groupDisabled: { ...groupMissing, disabled: true, expected: 1, stop: true },
   groupMismatch: { ...groupMissing, wrongModel: true, expected: 1, stop: true },
-  groupCancel: { ...groupMissing, cancel: true, expected: 1, stop: true },
+  groupCancel: { ...groupMissing, abortWait: true, expected: 1, stop: true },
   badResponse: { ...badResponse, tools: true, expected: 3 },
   badVisible: { ...badResponse, visible: true, expected: 1, stop: true },
   upstream,
@@ -172,7 +180,8 @@ async function run(cli, name, c) {
   let failedAt, abortTimer;
   let failures = 0, success = false, child, summaries = 0;
   const step = c.multi ? 2 : c.tools ? 1 : 0;
-  const turns = c.regression || c.afterProgress ? 16 : 100;
+  const direct = c.regression || c.groupMissing;
+  const turns = direct || c.afterProgress ? 16 : 100;
   const output = join(home, 'generated.js');
   const starts = [], ends = [], failedWrites = [];
   const retryWrite = c.retryWrite === true;
@@ -186,7 +195,7 @@ async function run(cli, name, c) {
     // OMP may also run capability probes and per-summary requests.
     const main = body.tools?.some(t => t.function?.name === (c.multi ? 'task' : 'read'));
     const childRequest = c.multi && !main && body.tools?.some(t => t.function?.name === 'read');
-    const summary = (c.limit || c.regression) && !main && body.messages.length > 1 && messages.length > 0 &&
+    const summary = (c.limit || direct) && !main && body.messages.length > 1 && messages.length > 0 &&
       (!c.multi || (!body.tools?.length && messages.length > step));
     if (summary) summaries++;
     if (summary && c.summaryError) {
@@ -213,24 +222,20 @@ async function run(cli, name, c) {
       return res.end(JSON.stringify({ error: { type: 'upstream_error', param: 'upstream_400',
         message: `invalid_request_error · ${id} 暂停供应，恢复时间另行通知，请先切换到 gpt-6-astra 继续使用（Codex 输入 /model）。 ${id} is paused until further notice; please switch to gpt-6-astra.` } }));
     }
-    if (main && c.groupMissing && failures < (c.failures ?? 1)) {
-      failures++;
-      const id = c.wrongModel ? 'other-model' : body.model;
-      failedAt = performance.now();
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      const detail = `Model "${id}" is not supported by any configured account in this group`;
-      return res.end(JSON.stringify({ error: { type: 'upstream_error', param: 'upstream_404',
-        code: c.structuredCode ? 'model_not_found' : undefined,
-        message: c.structuredCode ? detail : `model_not_found · ${detail}` } }));
-    }
-    const turnLimit = c.afterProgress ? messages.length === 1 || messages.length === 3 :
-      (c.limit || c.regression) && messages.length > step && messages.length <= step + (c.failures ?? 1);
-    if (main && (c.status || turnLimit)) {
-      res.writeHead(c.status || 400, { 'Content-Type': 'application/json' });
-      if (c.regression) {
+    const reject = c.afterProgress ? messages.length === 1 || messages.length === 3 :
+      (c.limit || direct) && messages.length > step && messages.length <= step + (c.failures ?? 1);
+    if (main && (c.status || reject)) {
+      res.writeHead(c.status || (c.groupMissing ? 404 : 400), { 'Content-Type': 'application/json' });
+      if (direct) {
         failedAt = performance.now();
         if (c.abortWait) abortTimer = setTimeout(() => child.stdin.write('{"type":"abort"}\n'), 250);
-        return res.end(JSON.stringify({ error: regression }));
+        if (c.regression) return res.end(JSON.stringify({ error: regression }));
+        const id = c.wrongModel ? 'other-model' : body.model;
+        const detail = `Model "${id}" is not supported by any configured account in this group`;
+        return res.end(JSON.stringify({ error: { type: 'upstream_error',
+          param: c.param || c.structuredCode ? 'upstream_404' : undefined,
+          code: c.structuredCode ? 'model_not_found' : c.param ? undefined : 'upstream_404',
+          message: c.structuredCode ? detail : `model_not_found · ${detail}` } }));
       }
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error',
         message: c.vision || c.multi ? limit100 : c.limit ? limit : c.error ?? site() } }));
@@ -251,7 +256,7 @@ async function run(cli, name, c) {
       chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'read_01', type: 'function',
         function: { name: 'read', arguments: JSON.stringify({ path: join(home, 'example.txt') }) } }] });
       chunk({}, 'tool_calls');
-    } else if (main && !c.limit && !c.regression && failures < (c.failures ?? 1)) {
+    } else if (main && !c.limit && !direct && failures < (c.failures ?? 1)) {
       failures++;
       chunk({ role: 'assistant', content: c.visible ? 'PARTIAL_OUTPUT' : ' ' });
       chunk({ reasoning_content: 'SYNTHETIC_THINKING' });
@@ -287,7 +292,7 @@ async function run(cli, name, c) {
     await once(server, 'listening');
     const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
     const provider = c.alias ? 'other' : 'codex';
-    const model = { id: c.paused ? 'gpt-6.3-astra' : 'test-llm', name: 'test-llm', contextWindow: 128000, maxTokens: 4096,
+    const model = { id: c.paused || c.groupMissing ? 'gpt-6.3-astra' : 'test-llm', name: 'test-llm', contextWindow: 128000, maxTokens: 4096,
       input: c.vision ? ['text', 'image'] : ['text'], reasoning: true,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     mkdirSync(join(dir, 'extensions'), { recursive: true });
@@ -324,7 +329,7 @@ async function run(cli, name, c) {
     writeFileSync(join(dir, omp ? 'models.yml' : 'models.json'), JSON.stringify({ providers: {
       [provider]: { baseUrl, api: 'openai-completions', apiKey: 'synthetic-test', models: catalog } } }));
     const retry = { enabled: !c.disabled, maxRetries: c.retries ?? 8,
-      baseDelayMs: c.cancel || (c.regression && c.abortWait) ? 1500 : c.regression && c.short ? 2 : 30 };
+      baseDelayMs: c.cancel || (direct && c.abortWait) ? 1500 : direct && c.short ? 2 : 30 };
     if (!omp) retry.provider = { maxRetries: 0 };
     const compaction = { enabled: !c.noCompact, keepRecentTokens: 20000 };
     if (omp) compaction.autoContinue = !c.noContinue;
@@ -336,7 +341,7 @@ async function run(cli, name, c) {
     if (omp) args.push('--no-title', '--no-skills', '--no-rules', '--no-lsp', '--no-context-files', '--no-ui');
     const sessions = join(dir, 'sessions', 'synthetic');
     const file = join(sessions, 'example.jsonl');
-    if (c.limit || c.regression || (c.partialWrite && !omp)) {
+    if (c.limit || direct || (c.partialWrite && !omp)) {
       mkdirSync(sessions, { recursive: true });
       const padding = c.short || c.partialWrite ? '' : ' XYZ'.repeat((c.long ? 40000 : 20000) / turns);
       history(file, home, model, provider, turns, padding);
@@ -351,7 +356,7 @@ async function run(cli, name, c) {
       SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC,
       PATHEXT: process.env.PATHEXT, PI_NATIVES_DIR: join(process.env.USERPROFILE, '.omp', 'natives'), OMP_DAEMON_IDLE_GRACE_MS: '1',
     });
-    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced || c.regression ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(cli, args, { cwd: home, env, timeout: c.resume || c.paced || direct ? 65000 : 24000, stdio: ['pipe', 'pipe', 'pipe'] });
     const send = data => child.stdin.write(JSON.stringify(data) + '\n');
     let diagnostics = '';
     child.stderr.on('data', data => { diagnostics += data; });
@@ -383,7 +388,7 @@ async function run(cli, name, c) {
         }
         if (e.message.stopReason === 'stop' && JSON.stringify(e.message.content).includes(ok)) success = true;
       }
-      if (c.abortWait && !c.regression && e.type === 'message_end' && e.message?.stopReason === 'error') {
+      if (c.abortWait && !direct && e.type === 'message_end' && e.message?.stopReason === 'error') {
         abortTimer = setTimeout(() => send({ type: 'abort' }), 500);
       }
       if (e.type === 'auto_retry_start' && c.cancel) send({ type: 'abort_retry' });
@@ -395,7 +400,7 @@ async function run(cli, name, c) {
     const info = `${cli}/${name} calls=${messages.length} outcomes=${outcomes} retries=${count('auto_retry_start')} settled=${settled}`;
     assert.ok(!/Failed to load extension|Extension error/i.test(diagnostics), info + ' load failure');
     assert.ok(settled, info);
-    if (name === 'regressionStop') assert.ok(messages.length >= 21 && messages.length <= 51, info);
+    if (name === 'regressionStop' || name === 'groupStop') assert.ok(messages.length >= 21 && messages.length <= 51, info);
     else assert.equal(messages.length, c.expected ?? 2, info);
     for (const request of messages) assert.equal(JSON.stringify(request).split(task).length, 2, info + ' task missing or duplicated');
     if (c.conflict) assert.ok(diagnostics.includes('FIXTURE_OWNER_ACTIVE'), info + ' owner lost');
@@ -412,9 +417,12 @@ async function run(cli, name, c) {
       assert.equal(count('retry_fallback_applied'), 0, info + ' unexpected fallback');
       assert.match(errors[0], /400 invalid_request_error · .*paused until further notice.*upstream_400/, info);
     }
-    if (c.groupMissing) assert.match(errors[0], c.structuredCode ? /404 Model .*upstream_404 code=model_not_found/ : /404 model_not_found .*upstream_404/, info);
+    if (c.groupMissing && c.stop && !c.abortWait) {
+      assert.match(errors.at(-1), /^404.*model_not_found/, info);
+      assert.match(errors.at(-1), /is not supported by any configured account in this group/, info);
+    }
     if (c.error === badResponse.error) assert.equal(errors[0], c.error, info);
-    if (c.regression) {
+    if (direct) {
       assert.equal(summaries, 0, info + ' unexpected summary');
       assert.equal(messages[0].filter(m => m.role === 'assistant').length, turns, info + ' fixture not loaded');
       assert.ok(requestedModels.every(id => id === model.id), info + ' changed model');
